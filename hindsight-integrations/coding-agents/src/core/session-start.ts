@@ -426,12 +426,18 @@ export async function buildSessionStartContext(args: {
     }
   }
 
-  // A live session has no memory tools (see mcp-server.ts), so no tool guide or page roster either:
-  // only the declaration, since the live session's notes are trusted only when the agent knows they
-  // are coming (see LIVE_DECLARATION).
-  let additionalContext = LIVE_DECLARATION;
+  // Thoughts exposes recall and reflect only. Keep the team's guidance beside the live
+  // declaration without advertising the page or write tools in the regular guide (#7838).
+  let additionalContext: string;
   let pages: PageRef[] = [];
-  if (!isLive(cfg, harness)) {
+  if (isLive(cfg, harness)) {
+    additionalContext = LIVE_DECLARATION;
+    const moments = cfg.toolGuideMoments?.trim();
+    if (moments)
+      additionalContext += `\n\nConsult memory first with hindsight_recall or hindsight_reflect:\n${moments}`;
+    const extra = cfg.toolGuideExtra?.trim();
+    if (extra) additionalContext += `\n\n${extra}`;
+  } else {
     if (!noAnswer) {
       try {
         pages = parsePageList(await client.listPages({ timeoutMs: cfg.injectTimeoutMs }));
@@ -444,17 +450,18 @@ export async function buildSessionStartContext(args: {
       }
     }
     additionalContext = buildPagesPreamble(pages, toolGuideOpts(cfg));
-    if (!noAnswer && client.getPage && client.getMentalModel) {
-      const pinned = await loadSessionContext(
-        {
-          getPage: client.getPage.bind(client),
-          getMentalModel: client.getMentalModel.bind(client),
-        },
-        cfg.sessionContext,
-        harness
-      );
-      if (pinned) additionalContext += `\n\n${pinned}`;
-    }
+  }
+  // Pinned entries are explicit reads at startup, independent of the tools exposed to the agent.
+  if (!noAnswer && client.getPage && client.getMentalModel) {
+    const pinned = await loadSessionContext(
+      {
+        getPage: client.getPage.bind(client),
+        getMentalModel: client.getMentalModel.bind(client),
+      },
+      cfg.sessionContext,
+      harness
+    );
+    if (pinned) additionalContext += `\n\n${pinned}`;
   }
   // An empty page roster is NOT an empty bank: a bank with memories and no pages still answers a
   // reflect (#5209), so only the confirmed-empty probe above defers it.

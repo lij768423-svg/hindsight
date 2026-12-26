@@ -210,7 +210,7 @@ describe("buildSessionStartContext", () => {
     expect(out.deferInitialReflect).toBe(true);
   });
 
-  it("a live session gets only the live declaration — no tool guide, no page roster", async () => {
+  it("a live session gets only the live declaration by default — no tool guide, no page roster", async () => {
     const listPages = vi.fn(listPagesOk);
     const out = await buildSessionStartContext({
       cwd: "/repo/dir",
@@ -226,6 +226,76 @@ describe("buildSessionStartContext", () => {
     });
     expect(out.additionalContext).toBe(LIVE_DECLARATION);
     expect(listPages).not.toHaveBeenCalled();
+  });
+
+  it.each(["claude-code", "codex"])(
+    "keeps custom guidance and pinned context without advertising page tools in %s thoughts sessions",
+    async (harness) => {
+      const listPages = vi.fn(listPagesOk);
+      const getPage = vi.fn(async () => ({ name: "Releases", body: "Check the release date." }));
+      const getMentalModel = vi.fn(async () => ({ name: "Policy", content: "Review changes." }));
+      const out = await buildSessionStartContext({
+        cwd: "/repo/dir",
+        bankId: "bank-1",
+        harness,
+        cfg: resolveConfig({
+          harness,
+          autoInject: "thoughts",
+          autoSeed: false,
+          toolGuideMoments: "Before a release.",
+          toolGuideExtra: "Prefer recent decisions.",
+          sessionContext: ["page:releases", "mental_model:policy"],
+        }),
+        client: {
+          listDocumentIds: async () => new Set<string>(),
+          listPages,
+          getPage,
+          getMentalModel,
+        },
+        detectLegacyPlugin: () => undefined,
+      });
+      const text = out.additionalContext ?? "";
+      expect(text.startsWith(LIVE_DECLARATION)).toBe(true);
+      expect(text).toContain("Before a release.");
+      expect(text).toContain("Prefer recent decisions.");
+      expect(text.indexOf("Prefer recent decisions.")).toBeLessThan(
+        text.indexOf("<hindsight_session_context>")
+      );
+      expect(text).toContain("Check the release date.\n\n## Policy\nReview changes.");
+      expect(text).not.toMatch(/hindsight_(pages|search_pages|read_page|ingest_document)/);
+      expect(listPages).not.toHaveBeenCalled();
+      expect(getPage).toHaveBeenCalledWith("releases", { timeoutMs: 5000 });
+      expect(getMentalModel).toHaveBeenCalledWith("policy", { timeoutMs: 5000 });
+    }
+  );
+
+  it("keeps local thoughts guidance but skips pinned reads after a timeout", async () => {
+    const getPage = vi.fn();
+    const getMentalModel = vi.fn();
+    const out = await buildSessionStartContext({
+      cwd: "/repo/dir",
+      bankId: "bank-1",
+      harness: "codex",
+      cfg: resolveConfig({
+        harness: "codex",
+        autoInject: "thoughts",
+        autoSeed: false,
+        toolGuideExtra: "Prefer recent decisions.",
+        sessionContext: ["page:releases", "mental_model:policy"],
+      }),
+      client: {
+        listDocumentIds: async () => new Set<string>(),
+        listPages: listPagesOk,
+        configureBankSettings: async () => {
+          throw new DOMException("timed out", "TimeoutError");
+        },
+        getPage,
+        getMentalModel,
+      },
+    });
+    expect(out.additionalContext).toContain("Prefer recent decisions.");
+    expect(getPage).not.toHaveBeenCalled();
+    expect(getMentalModel).not.toHaveBeenCalled();
   });
 
   it("threads the ASKING harness to the background seed (not the config loader's default) — #3247", async () => {
