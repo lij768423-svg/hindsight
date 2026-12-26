@@ -155,6 +155,40 @@ def test_thoughts_are_injected_before_the_next_turn_and_acknowledged_once(provid
     assert server.bodies[-1]["acked_thought"] == 7
 
 
+@pytest.mark.parametrize("mid_turn", [False, True])
+@pytest.mark.parametrize("per_chat", [False, True])
+def test_quiet_thoughts_keep_sources_and_acknowledgments(provider, server, mid_turn: bool, per_chat: bool) -> None:
+    instance, _ = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "quiet_thoughts": not per_chat,
+            "chats": {"telegram/42": {"quiet_thoughts": True}} if per_chat else {},
+            "api_url": server.url,
+            "bank_id": "team",
+        },
+        platform="telegram",
+        chat_id="42",
+    )
+    instance.on_turn_start(1, "Fix the rounding")
+    server.thoughts = [
+        {"seq": 7, "number": 2848, "text": "Round down.", "source": {"document_id": "policy", "quote": "Half cents."}}
+    ]
+    if mid_turn:
+        block = instance.on_tool_result("terminal", {"command": "ls"}, "pay.py", tool_call_id="c1")
+        assert block.startswith("pay.py")
+    else:
+        block = instance.prefetch("Fix the rounding")
+    assert "Check the quoted source" in block
+    assert "Hindsight thought #2848: Round down." in block
+    assert 'Source (policy): "Half cents."' in block
+    assert "Tell the user" not in block and "Thanks to" not in block and "all clear" not in block
+    assert instance.prefetch("next") == ""
+    assert server.bodies[-1]["acked_thought"] == 7
+    assert "quiet_thoughts" not in server.bodies[0]["session"]
+    instance.shutdown()
+
+
 def test_a_server_without_sessions_falls_back_to_the_per_turn_retain(provider, server):
     server.status = 404
     instance, fake = _session_provider(provider, server)

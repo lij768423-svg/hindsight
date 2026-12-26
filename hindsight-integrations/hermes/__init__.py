@@ -877,6 +877,7 @@ def _load_config() -> dict:
         "recall_sync": _scoped_flag("HINDSIGHT_RECALL_SYNC", False),
         "sessions_api": _scoped_flag("HINDSIGHT_SESSIONS_API", True),
         "thoughts": _scoped_flag("HINDSIGHT_THOUGHTS", False),
+        "quiet_thoughts": _scoped_flag("HINDSIGHT_QUIET_THOUGHTS", False),
         "retain_tool_outputs": _scoped_flag("HINDSIGHT_RETAIN_TOOL_OUTPUTS", False),
         "banks": {
             "hermes": {
@@ -1043,6 +1044,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._observation_scopes: Any = None
         # Live session mode (see _apply_retain_policy); set here so a disabled provider reads it too.
         self._sessions_api, self._thoughts, self._retain_tool_outputs = False, False, False
+        self._quiet_thoughts = False
         self._session_link: SessionLink | None = None
         self._session_turn = 0
         # In every message id: the server keeps the first message with an id, and a resumed chat or a
@@ -1358,7 +1360,12 @@ class HindsightMemoryProvider(MemoryProvider):
             },
             {
                 "key": "thoughts",
-                "description": "With sessions_api on: the session also checks each turn against memory and sends thoughts when the agent goes against what it records (one model call per check)",
+                "description": "With sessions_api on: the session also checks each turn against memory and sends thoughts when the agent goes against what it records (a check can make several model calls)",
+                "default": False,
+            },
+            {
+                "key": "quiet_thoughts",
+                "description": "Keep live thoughts and sources without asking the agent to credit or dismiss each one in its reply",
                 "default": False,
             },
             {
@@ -2391,6 +2398,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # The session's checks and thoughts: off, the session only saves the turns, and the prompt and
         # tool calls are no longer sent mid-turn (only a check reads them before the turn ends).
         self._thoughts = bool(cfg.get("thoughts", False))
+        self._quiet_thoughts = cfg.get("quiet_thoughts") is True
         # Tool output (command output, file contents) goes to the server only when the user turns this
         # on. The sessions API sends whole turns, and before it no tool output ever left the machine.
         self._retain_tool_outputs = bool(cfg.get("retain_tool_outputs", False))
@@ -2813,7 +2821,7 @@ class HindsightMemoryProvider(MemoryProvider):
         except Exception as exc:
             logger.warning("Hindsight session: thoughts not fetched: %s", exc)
             return ""
-        return thoughts_block(thoughts) if thoughts else ""
+        return thoughts_block(thoughts, quiet=self._quiet_thoughts) if thoughts else ""
 
     def _sync_session_turn(self, transcript: list[dict[str, Any]], bot_label: str | None) -> bool:
         """Send the finished turn into the session; False when there is no session to send it to."""
@@ -2877,7 +2885,7 @@ class HindsightMemoryProvider(MemoryProvider):
         except Exception as exc:
             logger.warning("Hindsight session: tool call not sent: %s", exc)
             return None
-        return f"{result}\n\n{thoughts_block(thoughts)}" if thoughts else None
+        return f"{result}\n\n{thoughts_block(thoughts, quiet=self._quiet_thoughts)}" if thoughts else None
 
     def recall_status(self) -> Optional[RecallStatus]:
         """Count injected by the last prefetch; None if nothing injected or ``recall_indicator=false``."""

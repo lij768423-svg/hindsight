@@ -24,10 +24,12 @@ def test_the_environment_sets_the_retain_label_the_indicators_and_sync_recall(he
         HINDSIGHT_RETAIN_INDICATOR="false",
         HINDSIGHT_RECALL_INDICATOR="0",
         HINDSIGHT_RECALL_SYNC="true",
+        HINDSIGHT_QUIET_THOUGHTS="true",
     )
     assert instance._retain_context == "conversation between the support bot and a customer"
     assert instance._retain_indicator is False
     assert instance._recall_indicator is False
+    assert instance._quiet_thoughts is True
     assert instance._recall_sync is True
     instance.shutdown()
 
@@ -37,6 +39,7 @@ def test_unset_variables_keep_the_defaults(hermes_env, monkeypatch):
     assert instance._retain_context == plugin._RETAIN_CONTEXT_DEFAULT
     assert instance._retain_indicator is True
     assert instance._recall_indicator is True
+    assert instance._quiet_thoughts is False
     assert instance._recall_sync is False
     instance.shutdown()
 
