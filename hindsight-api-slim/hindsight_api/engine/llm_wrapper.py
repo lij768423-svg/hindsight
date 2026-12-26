@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 from json_repair import repair_json
@@ -71,6 +72,7 @@ configure_http_logging()
 # reaching it then fails. The cap stays process-wide, which is what --workers N
 # already implied.
 _llm_max_concurrent = _get_raw_config().llm_max_concurrent
+_llm_background_priority = _get_raw_config().llm_background_priority
 _global_llm_semaphore = CrossLoopSemaphore(_llm_max_concurrent)
 
 
@@ -164,6 +166,22 @@ def _semaphores_for_scope(scope: str) -> list[CrossLoopSemaphore]:
     return [per_op, _global_llm_semaphore]
 
 
+# A session check is a reflect internally. Keep its scheduling identity across
+# child tasks without changing the provider, retry policy or trace scope.
+session_check_active: ContextVar[bool] = ContextVar("session_check_active", default=False)
+
+
+def llm_queue_depth() -> int:
+    """A waiting call queues on only one permit at a time."""
+    return _global_llm_semaphore.queued + sum(s.queued for s in _per_op_llm_semaphores.values())
+
+
+def _record_service(operation: str, scope: str, started: float) -> None:
+    from ..metrics import get_metrics_collector
+
+    get_metrics_collector().record_llm_permit(operation, scope, "service", time.monotonic() - started)
+
+
 async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     """Enter the scope's concurrency permits on ``stack``, timing the wait.
 
@@ -171,6 +189,7 @@ async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     slow LLM call can be attributed to queueing rather than to the provider --
     the two are otherwise indistinguishable in the reported duration (#3881).
     """
+    from ..metrics import get_metrics_collector
     from ..schema_context import get_current_bank_id, get_current_schema
     from ..worker.background import in_background_task
     from .llm_trace import current_call_metadata, current_trace_context, record_queue_wait
@@ -179,6 +198,9 @@ async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     # Calls from a background worker task yield the next free permit to any waiting
     # live request.
     background = in_background_task()
+    operation = "session_check" if session_check_active.get() else _scope_to_operation(scope) or "other"
+    order = _llm_background_priority
+    priority = order.index(operation) if background and operation in order else 0
     # Waiters take turns by tenant, then bank, so one bank's big document does not
     # make every other bank's calls wait behind all of its chunks. Inside a bank, the
     # document closest to done goes first.
@@ -191,9 +213,12 @@ async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     # Queued time is not this operation's work; time limits that opted in exclude it (#6140).
     with waiting_for_permit():
         for sem in _semaphores_for_scope(scope):
-            await sem.acquire(background=background, tenant=tenant, bank=bank, document=document)
+            await sem.acquire(background=background, priority=priority, tenant=tenant, bank=bank, document=document)
             stack.callback(sem.release)
-    record_queue_wait(time.monotonic() - queue_start)
+    started = time.monotonic()
+    record_queue_wait(started - queue_start)
+    get_metrics_collector().record_llm_permit(operation, scope, "queue", started - queue_start)
+    stack.callback(_record_service, operation, scope, started)
 
 
 @asynccontextmanager

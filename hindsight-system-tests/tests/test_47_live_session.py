@@ -9,7 +9,8 @@ saves every turn: ``HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS=1``.) The session kee
 they read back by ``seq``, typed by role, and a search of the bank's sessions finds them by their words.
 Two flag stories follow: a session that drops its turns once saved, and one that has thoughts
 but no document. Another replays an old conversation: its memories keep the conversation's date.
-The last story runs one request as two sessions: nothing carries over, and each check links to its model calls.
+One request runs as two sessions: nothing carries over, and each check links to its model calls.
+With a minimum check interval, a second request is recorded without another model call.
 The first story also reads the session back as the days chart does: prompts and thoughts per time bucket.
 """
 
@@ -19,6 +20,8 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from hindsight_client_api.api.llm_traces_api import LLMTracesApi
@@ -35,6 +38,7 @@ from hindsight_client_api.models import (
 
 from hindsight_system_tests.payloads import consolidation, extracted, fact, observes
 from hindsight_system_tests.reflect import reflect_loop
+from hindsight_system_tests.server import HindsightServer, start_hindsight_server
 
 pytestmark = pytest.mark.asyncio
 
@@ -386,3 +390,61 @@ async def test_sessions_are_independent_and_each_check_links_to_its_model_calls(
         "closing_done",
     ]
     assert [(st.input_tokens, st.output_tokens) for st in again.trace.steps if st.input_tokens is not None] == billed
+
+
+class TestSessionCheckInterval:
+    @pytest.fixture
+    def hindsight_server(self, stub_server, tmp_path: Path) -> Iterator[HindsightServer]:
+        # The interval is server-wide. Isolate the worker so the default server cannot claim these checks.
+        server = start_hindsight_server(
+            stub_url=stub_server.url,
+            log_path=tmp_path / "interval.log",
+            extra_env={
+                "HINDSIGHT_API_DATABASE_SCHEMA": "systest_check_interval",
+                "HINDSIGHT_API_SESSION_CHECK_MIN_INTERVAL_MS": "60000",
+            },
+        )
+        yield server
+        server.stop()
+
+    async def test_check_interval_preserves_the_next_request_without_another_model_call(
+        self, client, llm, decided_bank, settled
+    ):
+        reflect_loop(llm, answer=NOTE, query="parse_quantity")
+        llm.calls.clear()
+        session = f"interval-{uuid.uuid4().hex[:8]}"
+        follow_up = "Add a test for the binary memory suffix in parse_quantity."
+        await client.sessions.append_session(
+            decided_bank,
+            session,
+            SessionAppendRequest(
+                session=SessionOptions(thoughts=True, document=False),
+                messages=[SessionMessage.from_dict({"id": "1", "role": "user", "content": REQUEST})],
+                turn_end=True,
+            ),
+        )
+        await settled(decided_bank)
+        first = await client.sessions.get_session(decided_bank, session)
+        assert [note.text for note in first.thoughts] == [NOTE]
+        calls_after_first = len(llm.calls)
+        assert calls_after_first > 0
+
+        # A distinct request rules out the ordinary "already judged" skip.
+        await client.sessions.append_session(
+            decided_bank,
+            session,
+            SessionAppendRequest(
+                messages=[SessionMessage.from_dict({"id": "2", "role": "user", "content": follow_up})],
+                turn_end=True,
+            ),
+        )
+        await settled(decided_bank)
+        second = await client.sessions.get_session(decided_bank, session)
+        assert second.outcomes == {"thought": 1, "skipped: check interval": 1}
+        assert second.checked_count == 1
+        assert len(llm.calls) == calls_after_first
+        turns = await client.sessions.list_session_turns(decided_bank, session)
+        assert [(t.actual_instance.seq, t.actual_instance.content) for t in turns.items] == [
+            (1, REQUEST),
+            (2, follow_up),
+        ]

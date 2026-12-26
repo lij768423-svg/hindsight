@@ -41,8 +41,10 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, get_args
@@ -57,10 +59,11 @@ from ...extensions import (
     SessionSearchResult,
     SessionTurnsAppended,
 )
+from ...metrics import get_metrics_collector
 from ...worker.exceptions import DeferOperation
 from ..db_utils import acquire_with_retry, escape_like
 from ..llm_trace import new_trace_context, reset_trace_context, set_trace_context
-from ..llm_wrapper import sanitize_value
+from ..llm_wrapper import llm_queue_depth, sanitize_value, session_check_active
 from ..schema import fq_table
 from ..token_encoding import count_tokens
 from . import watch as W
@@ -414,6 +417,18 @@ def _seen_at(m: W.Moment) -> datetime | None:
     return datetime.fromisoformat(m.seen_at) if m.seen_at else None
 
 
+def _mark_delivery(notes: list[ThoughtLog], at: datetime, last_seq: int, last_tool_seq: int) -> None:
+    # A newer message is observable, but whether a particular edit depended on
+    # the thought is known only to the client. Count first delivery, not retries.
+    for note in notes:
+        note.delivered_at = at
+        advanced = note.turn_seq is not None and last_seq > note.turn_seq
+        after_tool = note.turn_seq is not None and last_tool_seq > note.turn_seq
+        get_metrics_collector().record_thought_delivery(
+            advanced, after_tool, max(0.0, (at - note.created_at).total_seconds())
+        )
+
+
 def _thoughts_after(notes: list[ThoughtLog], after: int) -> list[SessionThought]:
     return [SessionThought(seq=n.seq, number=n.number, text=n.text, source=n.source) for n in notes if n.seq > after]
 
@@ -460,19 +475,31 @@ async def _add_moments(
 
 
 async def _thoughts(
-    conn: Any, bank_id: str, session_id: str, *, after: int = 0, lock: bool = False
+    conn: Any, bank_id: str, session_id: str, *, after: int = 0, lock: bool = False, delivery: bool = False
 ) -> list[ThoughtLog]:
     """The session's thoughts after note ``after`` (by their seq in the session), oldest first."""
+    # Expiration only applies to first delivery. Keep the audit history and
+    # replay unacknowledged deliveries even if the client was disconnected.
+    ttl = get_config().session_thought_max_age_ms if delivery else 0
+    columns = "thought, record" if ttl else "thought"
     rows = await conn.fetch(
         f"""
-        SELECT thought FROM {fq_table("session_moments")}
+        SELECT {columns} FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 AND thought_seq > $3 ORDER BY thought_seq{" FOR UPDATE" if lock else ""}
         """,
         bank_id,
         session_id,
         after,
     )
-    return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
+    notes: list[ThoughtLog] = []
+    for row in rows:
+        note = ThoughtLog.model_validate(conn.parse_json(row["thought"]))
+        if ttl and note.delivered_at is None:
+            started = MomentRecord.model_validate(conn.parse_json(row["record"])).started_at or note.created_at
+            if _now() - started > timedelta(milliseconds=ttl):
+                continue
+        notes.append(note)
+    return notes
 
 
 async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: datetime) -> list[ThoughtLog]:
@@ -598,6 +625,10 @@ class SessionNotFoundError(LookupError):
 class SessionService:
     def __init__(self, engine: MemoryEngine, turns: TurnStore | None = None) -> None:
         self._engine = engine
+        limit = get_config().session_check_max_concurrent
+        # Nonblocking only: the worker must stay available for saves. A thread
+        # semaphore supports engines used from multiple event loops.
+        self._check_slots = threading.BoundedSemaphore(limit) if limit else None
         self.turns = turns or RoutedTurnStore(PostgresTurnStore(engine._get_backend))
 
     async def _defaults(self, bank_id: str, request_context: RequestContext) -> SessionSettings:
@@ -711,6 +742,8 @@ class SessionService:
                     turns.append(turn)
                 for raw_event in _events_of(m):
                     event = W.Event.model_validate(sanitize_value(raw_event.model_dump()))
+                    if settings.thoughts and event.kind == "tool_call":
+                        state.last_tool_seq = last_seq
                     if settings.thoughts and (step := W.step_of(event)) is not None:
                         passed += W.read_step(state, step, seq=last_seq, at=at.isoformat())
                     if event.kind == "message" and event.role == "assistant":
@@ -747,11 +780,10 @@ class SessionService:
             # was wiped (a reboot clears the temp dir it lives in) sends 0 and was handed every
             # note of the session again (live, 2026-11-18). A lost response loses nothing: its
             # ack never reached the server, so the note is still after `acked`.
-            waiting = await _thoughts(conn, bank_id, session_id, after=acked)
+            waiting = await _thoughts(conn, bank_id, session_id, after=acked, delivery=True)
             out = _thoughts_after(waiting, acked)
             handed = [n for n in waiting if n.delivered_at is None]
-            for n in handed:
-                n.delivered_at = at
+            _mark_delivery(handed, at, last_seq, state.last_tool_seq)
             await _save_thoughts(conn, bank_id, session_id, handed)
             await conn.execute(
                 f"""
@@ -899,8 +931,8 @@ class SessionService:
         async with acquire_with_retry(backend) as conn:
             row = await conn.fetchrow(
                 f"""
-                SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
-                       checking_since
+                SELECT acked_thought, last_seq, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
+                       {_json_text(conn, "watch_state", "last_tool_seq")} AS last_tool_seq, checking_since
                 FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2
                 """,
                 bank_id,
@@ -909,14 +941,13 @@ class SessionService:
             if row is None:
                 return SessionAppendResponse(thoughts=[], checking=False)
             acked = max(int(row["acked_thought"]), ack or 0)  # the highest ack: see append
-            notes = await _thoughts(conn, bank_id, session_id, after=acked)
+            notes = await _thoughts(conn, bank_id, session_id, after=acked, delivery=True)
             if acked != int(row["acked_thought"]) or any(n.delivered_at is None for n in notes):
                 async with conn.transaction():
-                    notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True)
+                    notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True, delivery=True)
                     handed = [n for n in notes if n.delivered_at is None]
                     at = _now()
-                    for n in handed:
-                        n.delivered_at = at
+                    _mark_delivery(handed, at, int(row["last_seq"]), int(row["last_tool_seq"] or 0))
                     await _save_thoughts(conn, bank_id, session_id, handed)
                     await conn.execute(
                         f"""
@@ -1016,11 +1047,39 @@ class SessionService:
         if wake and self._engine._task_backend.can_defer:
             raise DeferOperation(exec_date=min(wake), reason="waiting for the session to settle or go idle")
 
+    def _admit_check(self, state: W.WatchState, now: datetime, permits: ExitStack) -> str | None:
+        cfg = get_config()
+        # Oracle returns a naive UTC timestamp.
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        interval = cfg.session_check_min_interval_ms
+        if interval and state.last_check_ms is not None and now_ms - state.last_check_ms < interval:
+            return "check interval"
+        if cfg.session_check_max_queued >= 0 and llm_queue_depth() > cfg.session_check_max_queued:
+            return "LLM queue"
+        if self._check_slots is not None:
+            if not self._check_slots.acquire(blocking=False):
+                return "check concurrency"
+            permits.callback(self._check_slots.release)
+        if interval:
+            state.last_check_ms = now_ms
+        return None
+
     async def _run_checks(self, bank_id: str, session_id: str, rc: RequestContext) -> datetime | None:
         """Check the session's pending moments, one at a time. Returns when a moment that has not
         settled yet may be checked, or None."""
+        with ExitStack() as permits:
+            return await self._check_rounds(bank_id, session_id, rc, permits)
+
+    async def _check_rounds(
+        self, bank_id: str, session_id: str, rc: RequestContext, permits: ExitStack
+    ) -> datetime | None:
         backend = await self._engine._get_backend()
         for _ in range(MAX_ROUNDS):
+            # Release the previous round's slot before taking the next moment.
+            # The outer stack also releases it on cancellation, errors and early returns.
+            permits.close()
             # Take the moment under the session's lock; the slow part runs without it.
             async with acquire_with_retry(backend) as conn:
                 async with conn.transaction():
@@ -1043,7 +1102,14 @@ class SessionService:
                         # failed attempt, and appends meanwhile fold into this same operation.
                         return settle
                     moment = W.take_moment(state)
+                    previously_judged = state.judged
                     skip = W.skip_reason(state, moment) if moment else None
+                    if moment and not skip:
+                        skip = self._admit_check(state, row["db_now"], permits)
+                        if skip:
+                            # A budget skip is not a judgement: the same request
+                            # can be checked when there is room.
+                            state.judged = previously_judged
                     await conn.execute(
                         f"""
                         UPDATE {fq_table("sessions")}
@@ -1153,6 +1219,7 @@ class SessionService:
         started_at = _now()
         t0 = time.monotonic()
         trace_token = set_trace_context(run)
+        check_token = session_check_active.set(True)
         try:
             # What reflect reads, mental models aside: observations, facts and source documents, each
             # memory as its text and dates. It read observations only until 2026-12-17; replayed on
@@ -1197,6 +1264,7 @@ class SessionService:
             logger.warning(f"session check failed for {bank_id}/{session_id}: {e}")
             error = "failed"
         finally:
+            session_check_active.reset(check_token)
             reset_trace_context(trace_token)
         reflect_ms = int((time.monotonic() - t0) * 1000)
         memory_ids = [x.id for x in memories]

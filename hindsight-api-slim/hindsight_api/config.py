@@ -1183,6 +1183,11 @@ ENV_WORKER_SHUTDOWN_DRAIN_SECONDS = "HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS
 
 # Live sessions: how long Hindsight lets a session settle before it checks a moment
 ENV_SESSION_CHECK_QUIET_MS = "HINDSIGHT_API_SESSION_CHECK_QUIET_MS"
+ENV_SESSION_CHECK_MIN_INTERVAL_MS = "HINDSIGHT_API_SESSION_CHECK_MIN_INTERVAL_MS"
+ENV_SESSION_CHECK_MAX_CONCURRENT = "HINDSIGHT_API_SESSION_CHECK_MAX_CONCURRENT"
+ENV_SESSION_CHECK_MAX_QUEUED = "HINDSIGHT_API_SESSION_CHECK_MAX_QUEUED"
+ENV_SESSION_THOUGHT_MAX_AGE_MS = "HINDSIGHT_API_SESSION_THOUGHT_MAX_AGE_MS"
+ENV_LLM_BACKGROUND_PRIORITY = "HINDSIGHT_API_LLM_BACKGROUND_PRIORITY"
 ENV_SESSION_CHECK_MAX_WAIT_MS = "HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS"
 ENV_SESSION_IDLE_MS = "HINDSIGHT_API_SESSION_IDLE_MS"
 ENV_SESSION_SAVE_EVERY_TURNS = "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS"
@@ -2458,6 +2463,11 @@ DEFAULT_WORKER_HTTP_PORT = 8889  # HTTP port for worker metrics/health
 # it appeared: an agent's plan and the command right after it are one check, not two. The values
 # the sde-bench client watcher used (1s quiet, 3s at most).
 DEFAULT_SESSION_CHECK_QUIET_MS = 1000
+DEFAULT_SESSION_CHECK_MIN_INTERVAL_MS = 0
+DEFAULT_SESSION_CHECK_MAX_CONCURRENT = 0
+DEFAULT_SESSION_CHECK_MAX_QUEUED = -1
+DEFAULT_SESSION_THOUGHT_MAX_AGE_MS = 0
+DEFAULT_LLM_BACKGROUND_PRIORITY: tuple[str, ...] = ()
 DEFAULT_SESSION_CHECK_MAX_WAIT_MS = 3000
 # A session quiet this long is idle: its unsaved turns are saved (a client that stopped mid-turn).
 DEFAULT_SESSION_IDLE_MS = 600_000
@@ -2782,6 +2792,16 @@ class JsonFormatter(logging.Formatter):
 def _parse_str_list(value: str) -> list[str]:
     """Parse a comma-separated string into a non-empty list of stripped tokens."""
     return [v.strip() for v in value.split(",") if v.strip()]
+
+
+def _background_priority(raw: str | None) -> tuple[str, ...]:
+    """An empty policy keeps the existing fair queue. A partial order would silently demote a class."""
+    if not raw or not raw.strip():
+        return DEFAULT_LLM_BACKGROUND_PRIORITY
+    order = tuple(_parse_str_list(raw))
+    if len(order) != 3 or set(order) != {"session_check", "retain", "consolidation"}:
+        raise ValueError(f"{ENV_LLM_BACKGROUND_PRIORITY} must list session_check, retain and consolidation once each")
+    return order
 
 
 def _parse_positive_int(name: str, raw: str | None, default: int) -> int:
@@ -4435,6 +4455,11 @@ class HindsightConfig:
     worker_id: str | None
     worker_poll_interval_ms: int
     session_check_quiet_ms: int
+    session_check_min_interval_ms: int
+    session_check_max_concurrent: int
+    session_check_max_queued: int
+    session_thought_max_age_ms: int
+    llm_background_priority: tuple[str, ...]
     session_check_max_wait_ms: int
     session_idle_ms: int
     session_save_every_turns: int
@@ -6513,6 +6538,25 @@ class HindsightConfig:
             worker_id=os.getenv(ENV_WORKER_ID) or DEFAULT_WORKER_ID,
             worker_poll_interval_ms=int(os.getenv(ENV_WORKER_POLL_INTERVAL_MS, str(DEFAULT_WORKER_POLL_INTERVAL_MS))),
             session_check_quiet_ms=int(os.getenv(ENV_SESSION_CHECK_QUIET_MS, str(DEFAULT_SESSION_CHECK_QUIET_MS))),
+            session_check_min_interval_ms=_parse_non_negative_int(
+                ENV_SESSION_CHECK_MIN_INTERVAL_MS,
+                os.getenv(ENV_SESSION_CHECK_MIN_INTERVAL_MS),
+                DEFAULT_SESSION_CHECK_MIN_INTERVAL_MS,
+            ),
+            session_check_max_concurrent=_parse_non_negative_int(
+                ENV_SESSION_CHECK_MAX_CONCURRENT,
+                os.getenv(ENV_SESSION_CHECK_MAX_CONCURRENT),
+                DEFAULT_SESSION_CHECK_MAX_CONCURRENT,
+            ),
+            session_check_max_queued=_parse_non_negative_int(
+                ENV_SESSION_CHECK_MAX_QUEUED, os.getenv(ENV_SESSION_CHECK_MAX_QUEUED), DEFAULT_SESSION_CHECK_MAX_QUEUED
+            ),
+            session_thought_max_age_ms=_parse_non_negative_int(
+                ENV_SESSION_THOUGHT_MAX_AGE_MS,
+                os.getenv(ENV_SESSION_THOUGHT_MAX_AGE_MS),
+                DEFAULT_SESSION_THOUGHT_MAX_AGE_MS,
+            ),
+            llm_background_priority=_background_priority(os.getenv(ENV_LLM_BACKGROUND_PRIORITY)),
             session_check_max_wait_ms=int(
                 os.getenv(ENV_SESSION_CHECK_MAX_WAIT_MS, str(DEFAULT_SESSION_CHECK_MAX_WAIT_MS))
             ),

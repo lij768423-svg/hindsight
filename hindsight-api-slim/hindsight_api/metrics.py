@@ -309,6 +309,12 @@ class MetricsCollectorBase:
         """Record a single completed operation with an explicit outcome (see OperationOutcome)."""
         raise NotImplementedError
 
+    def record_thought_delivery(self, advanced: bool, after_tool: bool, seconds: float) -> None:
+        """Time from writing a thought to its first handoff."""
+
+    def record_llm_permit(self, operation: str, scope: str, phase: str, seconds: float) -> None:
+        """Time waiting for a permit or holding all permits, per attempt."""
+
     def record_llm_call(
         self,
         provider: str,
@@ -514,6 +520,14 @@ class MetricsCollector(MetricsCollectorBase):
             name="hindsight.operation.total", description="Total number of operations executed", unit="operations"
         )
 
+        self.thought_delivery = self.meter.create_histogram(
+            name="hindsight.session.thought.delivery",
+            description="Delay before a new thought reaches the client",
+            unit="s",
+        )
+        self.llm_permit = self.meter.create_histogram(
+            name="hindsight.llm.permit.duration", description="LLM permit queue and service time per attempt", unit="s"
+        )
         # LLM call latency histogram (in seconds)
         # Records duration of LLM API calls with provider, model, and scope dimensions
         self.llm_duration = self.meter.create_histogram(
@@ -824,6 +838,14 @@ class MetricsCollector(MetricsCollectorBase):
             attributes["bank_id"] = bank_id
 
         self.retain_documents_total.add(1, attributes)
+
+    def record_thought_delivery(self, advanced: bool, after_tool: bool, seconds: float) -> None:
+        self.thought_delivery.record(seconds, {"advanced": advanced, "after_tool": after_tool, **self._tenant_attrs()})
+
+    def record_llm_permit(self, operation: str, scope: str, phase: str, seconds: float) -> None:
+        self.llm_permit.record(
+            seconds, {"operation": operation, "scope": scope, "phase": phase, **self._tenant_attrs()}
+        )
 
     def record_llm_call(
         self,
