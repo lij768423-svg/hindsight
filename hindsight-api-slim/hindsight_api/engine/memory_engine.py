@@ -15454,6 +15454,7 @@ class MemoryEngine(MemoryEngineInterface):
         chunk_id: str,
         *,
         request_context: "RequestContext",
+        tag_groups: list[TagGroup] | None = None,
     ):
         """
         Get a specific chunk by its ID.
@@ -15480,6 +15481,8 @@ class MemoryEngine(MemoryEngineInterface):
             _cbank, _cdoc, _cidx = _parsed.bank_id, _parsed.document_id, _parsed.chunk_index
             if _chunk_store.store_owned_for(_cbank):
                 _scope = await self._authorize_bank_read(_cbank, BankReadOperation.GET_CHUNK, request_context)
+                if tag_groups:
+                    _scope = [*(_scope or []), *tag_groups]
                 if _scope:
                     async with acquire_with_retry(await self._get_backend()) as _conn:
                         if not await self._document_in_tag_scope(_conn, _cbank, _cdoc, _scope):
@@ -15509,6 +15512,8 @@ class MemoryEngine(MemoryEngineInterface):
                 return None
 
             _scope = await self._authorize_bank_read(chunk["bank_id"], BankReadOperation.GET_CHUNK, request_context)
+            if tag_groups:
+                _scope = [*(_scope or []), *tag_groups]
             # A chunk is its document's text: it is visible only when the document is (404 otherwise).
             if not await self._document_in_tag_scope(conn, chunk["bank_id"], chunk["document_id"], _scope):
                 return None

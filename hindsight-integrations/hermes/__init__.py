@@ -62,7 +62,15 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
-from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
+from .sessions import (
+    SessionLink,
+    SessionOptions,
+    ThoughtExclusion,
+    ThoughtTags,
+    thoughts_block,
+    tool_call_messages,
+    turn_messages,
+)
 from .settings import (
     _DEFAULT_API_URL,
     _DEFAULT_IDLE_TIMEOUT,
@@ -2039,6 +2047,8 @@ class HindsightMemoryProvider(MemoryProvider):
     # -- lifecycle ---------------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs) -> None:
+        # A reused provider must not deliver pending notes across chat/filter changes.
+        self._session_link = None
         self._session_id = str(session_id or "").strip()
         self._prefetch_queued = False  # a new session: its first turn queues its own recall
         self._parent_session_id = str(kwargs.get("parent_session_id", "") or "").strip()
@@ -2755,6 +2765,19 @@ class HindsightMemoryProvider(MemoryProvider):
 
     # -- live session --------------------------------------------------------------
 
+    def _thought_tag_groups(self) -> list[ThoughtTags | ThoughtExclusion] | None:
+        """Automatic Thoughts must respect both read policies, including this chat's exclusions."""
+        if not self._thoughts:
+            return None
+        groups: list[ThoughtTags | ThoughtExclusion] = []
+        if self._recall_tags:
+            groups.append(ThoughtTags(tags=self._recall_tags, match=self._recall_tags_match))
+        if self._reflect_tags:
+            groups.append(ThoughtTags(tags=self._reflect_tags, match=self._reflect_tags_match))
+        if self._recall_exclude_tags:
+            groups.append(ThoughtExclusion(exclude=ThoughtTags(tags=self._recall_exclude_tags, match="any_strict")))
+        return groups or None
+
     def _session(self) -> SessionLink | None:
         """The live session link, when session mode is on and the server has sessions."""
         if not self._sessions_api or self._mode == "disabled" or not self._session_id:
@@ -2772,6 +2795,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 context=self._retain_context,
                 strategy=self._retain_strategy or None,
                 tags=self._tags or None,
+                thought_tag_groups=self._thought_tag_groups(),
                 observation_scopes=self._observation_scopes or None,
             )
             self._session_link = SessionLink(

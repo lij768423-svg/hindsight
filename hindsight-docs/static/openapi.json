@@ -27155,6 +27155,62 @@
       },
       "SessionOptions": {
         "properties": {
+          "thought_tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Tags",
+            "description": "Filter the memories Thoughts reads, as on reflect. Fixed at session creation."
+          },
+          "thought_tags_match": {
+            "type": "string",
+            "enum": [
+              "any",
+              "all",
+              "any_strict",
+              "all_strict",
+              "exact"
+            ],
+            "title": "Thought Tags Match",
+            "description": "How to match thought_tags. Use exact with [] to read only untagged memories.",
+            "default": "any"
+          },
+          "thought_tag_groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TagGroupLeaf"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupAnd-Input"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupOr-Input"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupNot-Input"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Tag Groups",
+            "description": "AND-ed read filters for Thoughts, as on reflect. Mutually exclusive with thought_tags."
+          },
           "document_id": {
             "anyOf": [
               {
@@ -27376,6 +27432,62 @@
       },
       "SessionSettings": {
         "properties": {
+          "thought_tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Tags",
+            "description": "Filter the memories Thoughts reads, as on reflect. Fixed at session creation."
+          },
+          "thought_tags_match": {
+            "type": "string",
+            "enum": [
+              "any",
+              "all",
+              "any_strict",
+              "all_strict",
+              "exact"
+            ],
+            "title": "Thought Tags Match",
+            "description": "How to match thought_tags. Use exact with [] to read only untagged memories.",
+            "default": "any"
+          },
+          "thought_tag_groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TagGroupLeaf"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupAnd-Output"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupOr-Output"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TagGroupNot-Output"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Tag Groups",
+            "description": "AND-ed read filters for Thoughts, as on reflect. Mutually exclusive with thought_tags."
+          },
           "document": {
             "type": "boolean",
             "title": "Document",

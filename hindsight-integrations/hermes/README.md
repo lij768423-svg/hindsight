@@ -442,6 +442,14 @@ the sessions API, or the checkpoint before Hermes compresses a conversation):
 | `retain_tool_outputs` | `false` | Send tool output (command output, file contents, fetched pages) to Hindsight with the conversation: the sessions API (each tool's result as part of the turn) and the context-compression checkpoint. Off, a tool call goes with its name and the web addresses in its arguments only, and its result is a note saying the output was not sent. |
 | `thoughts` | `false` | With `sessions_api` on, the session also checks what the agent does against what memory records, and writes a thought when something conflicts. The prompt goes in when a turn starts and each tool call as soon as the tool returns (with its output only under `retain_tool_outputs`); a thought reaches the agent on the next tool result (or before the next turn), never delaying it, and the agent credits a thought it used to you with a `Thanks to Hindsight thought #N` line. Each check is a model call. |
 
+Thoughts reads memories and source quotes matching **both** `recall_tags` and `reflect_tags` when set,
+using each setting's match mode and excluding `recall_exclude_tags`. Per-chat overrides apply.
+The default `any` also includes untagged memories. Choose `any_strict` to exclude them.
+`retain_tags` only controls saves. Start a new session after changing read filters.
+When a filter is set, Hermes checks server support with an empty poll before sending messages.
+If support is missing, Hermes warns, turns off live thoughts and falls back to per-turn saves
+when auto-retain is enabled.
+
 ### Integration
 
 | Key | Default | Description |

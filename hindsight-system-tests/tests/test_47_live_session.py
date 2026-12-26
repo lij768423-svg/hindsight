@@ -287,6 +287,39 @@ async def test_a_replayed_conversation_is_remembered_at_its_own_date(client, llm
     ]
 
 
+async def test_a_sessions_read_filter_controls_the_watchers_evidence(client, llm, decided_bank, settled):
+    """One untagged decision in the bank. The stub always says NOTE, so compare what it actually saw."""
+
+    # The published client forwards SessionOptions.to_dict(). Until the next release generates
+    # these fields, declare them on that model so the same SDK call sends the new options.
+    class FilteredSessionOptions(SessionOptions):
+        thought_tags: list[str]
+        thought_tags_match: str
+
+    reflect_loop(llm, answer=NOTE, query="parse_quantity")
+    for match in ("any", "any_strict"):
+        session = f"read-{uuid.uuid4().hex[:8]}"
+        await client.sessions.append_session(
+            decided_bank,
+            session,
+            SessionAppendRequest(
+                session=FilteredSessionOptions(
+                    thoughts=True, document=False, tags=["write"], thought_tags=["chat"], thought_tags_match=match
+                ),
+                messages=[SessionMessage.from_dict({"id": "1", "role": "user", "content": REQUEST})],
+            ),
+        )
+        detail = await _session_once(client, decided_bank, session, lambda s: s.thoughts, "note")
+        (note,) = detail.thoughts
+        assert note.text == NOTE
+        assert note.trace is not None
+        if match == "any":
+            assert DECISION in [m.text for m in note.trace.memories]
+        else:
+            assert (note.trace.memories, note.memory_ids, note.source) == ([], [], None)
+    await settled(decided_bank)
+
+
 async def test_a_clients_thought_query_is_asked_at_every_check(client, llm, decided_bank, settled):
     """A client adds to the watcher's question through the append's ``state.thought_query``: the check
     asks it (the thought's trace shows the question), and reflect reads it."""

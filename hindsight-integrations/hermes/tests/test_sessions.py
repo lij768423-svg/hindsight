@@ -23,6 +23,7 @@ class _Sessions:
         self.bodies: list[dict] = []
         self.thoughts: list[dict] = []
         self.status = status
+        self.filters_supported = True
 
 
 @pytest.fixture
@@ -43,6 +44,8 @@ def server():
             }
             data = json.dumps(out).encode()
             self.send_response(200)
+            if state.filters_supported:
+                self.send_header("X-Hindsight-Thought-Filters", "1")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -434,3 +437,89 @@ def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, serv
     assert len(server.bodies) == 1
     assert [r["bank_id"] for r in client.retains] == ["shared"]
     assert "Fix the rounding" in client.retains[0]["items"][0]["content"]
+
+
+def test_thought_filters_follow_chat_without_changing_save_tags(provider, server):
+    cfg = {
+        "sessions_api": True,
+        "thoughts": True,
+        "api_url": server.url,
+        "bank_id": "team",
+        "retain_tags": ["save"],
+        "recall_tags": ["default"],
+        "reflect_tags": ["project"],
+        "reflect_tags_match": "all_strict",
+        "chats": {"telegram/-42": {"recall_tags": ["chat:{chat}"], "recall_exclude_tags": ["draft"]}},
+    }
+    instance, _ = provider(cfg, platform="telegram", chat_id="-42")
+    instance.on_turn_start(1, "What is the shipping policy?")
+    instance.sync_turn("What is the shipping policy?", "Next day.")
+    instance.shutdown()
+    probe, start, end = server.bodies
+    assert probe["messages"] == [] and "session" not in probe
+    assert start["session"]["thought_tag_groups"] == [
+        {"tags": ["chat:-42"], "match": "any"},
+        {"tags": ["project"], "match": "all_strict"},
+        {"not": {"tags": ["draft"], "match": "any_strict"}},
+    ]
+    assert "save" in start["session"]["tags"]
+    assert end["session"]["thought_tag_groups"] == start["session"]["thought_tag_groups"]
+
+
+def test_filtered_session_does_not_send_messages_to_a_legacy_watcher(provider, server, caplog):
+    server.filters_supported = False
+    server.thoughts = [{"seq": 1, "text": "Out of scope"}]
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_exclude_tags": "other",
+        }
+    )
+    instance.on_turn_start(1, "What is the shipping policy?")
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    instance.sync_turn("What is the shipping policy?", "Next day.")
+    instance.shutdown()
+    assert len(server.bodies) == 1 and server.bodies[0]["messages"] == []
+    assert "did not confirm Thoughts tag filters" in caplog.text
+    assert fake.retains
+
+
+def test_filtered_session_drops_a_reply_if_the_server_loses_support(provider, server):
+    instance, _ = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "reflect_tags": ["work"],
+            "auto_retain": False,
+        }
+    )
+    server.thoughts = [{"seq": 1, "text": "Buffered before the downgrade"}]
+    instance.on_turn_start(1, "What is the shipping policy?")
+    server.filters_supported = False
+    server.thoughts = [{"seq": 1, "text": "Out of scope"}]
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    assert instance._session() is None
+    instance.shutdown()
+
+
+def test_a_changed_filter_cannot_resume_the_old_sessions_thoughts(provider, server, caplog):
+    instance, _ = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_tags": ["work"],
+        }
+    )
+    instance.on_turn_start(1, "What is the shipping policy?")
+    server.status = 409
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    assert instance._session() is None
+    assert "start a new session" in caplog.text
+    instance.shutdown()

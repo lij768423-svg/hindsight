@@ -8159,6 +8159,7 @@ def _register_routes(app: FastAPI):
     )
     async def api_append_session(
         bank_id: str,
+        response: Response,
         session_id: str = FastAPIPath(min_length=1, max_length=256),
         request: SessionAppendRequest = Body(...),
         request_context: RequestContext = Depends(get_request_context),
@@ -8167,7 +8168,13 @@ def _register_routes(app: FastAPI):
         if session_id == "search":
             raise HTTPException(status_code=400, detail="'search' is reserved; pick another session id")
         try:
-            return await app.state.memory.sessions.append(bank_id, session_id, request, request_context=request_context)
+            result = await app.state.memory.sessions.append(
+                bank_id, session_id, request, request_context=request_context
+            )
+            # Older servers silently ignore new session options. Clients can probe with
+            # an empty poll before streaming a single message to a filtered watcher.
+            response.headers["X-Hindsight-Thought-Filters"] = "1"
+            return result
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):

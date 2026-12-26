@@ -500,6 +500,52 @@ async def test_the_clients_thought_query_is_added_to_every_check_until_cleared(m
     assert [c["query"] for c in calls] == [f"{QUESTION}\n\nAlso: {rule}", f"{QUESTION}\n\nAlso: {rule}", QUESTION]
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {},
+        {"thought_tags": ["team"], "thought_tags_match": "all_strict"},
+        {"thought_tags": [], "thought_tags_match": "exact"},
+        {"thought_tag_groups": [{"tags": ["team"]}, {"not": {"tags": ["draft"]}}]},
+    ],
+)
+async def test_every_check_uses_the_sessions_read_filter_independent_of_writes(
+    memory, request_context, monkeypatch, scope
+):
+    calls: list[dict] = []
+    monkeypatch.setattr(memory, "reflect_async", _reflect_stub([], calls))
+    bank, sessions = _bank(), memory.sessions
+    prompt = {"id": "1", "role": "user", "text": "Fix the rounding in pay/rounding.py"}
+    await sessions.append(
+        bank, "s1", _req(prompt, thoughts=True, document=False, tags=["save"], **scope), request_context=request_context
+    )
+    await sessions.append(bank, "s1", _req(*_edit("1", "HALF_UP"), tags=["later"]), request_context=request_context)
+    expected = SessionOptions(**scope)
+    assert len(calls) == 2
+    for call in calls:
+        assert call["tags"] == expected.thought_tags
+        assert call["tags_match"] == expected.thought_tags_match
+        assert call["tag_groups"] == expected.thought_tag_groups
+
+
+async def test_thought_filters_are_fixed_before_the_first_check(api_client):
+    url = f"/v1/default/banks/{_bank()}/sessions/s1"
+    probe = await api_client.post(url, json={"messages": []})
+    assert probe.headers["X-Hindsight-Thought-Filters"] == "1"
+    assert (await api_client.get(url)).status_code == 404
+    mixed = {"thought_tags": ["chat"], "thought_tag_groups": [{"tags": ["team"]}]}
+    assert (await api_client.post(url, json={"session": mixed})).status_code == 422
+    original = {"session": {"thought_tags": ["chat"], "thought_tags_match": "any_strict"}}
+    for _ in range(2):  # a retry is safe
+        assert (await api_client.post(url, json=original)).status_code == 200
+    # Generated clients may include the default match mode on unrelated updates.
+    update = {"session": {"tags": ["write"], "thought_tags_match": "any"}}
+    assert (await api_client.post(url, json=update)).status_code == 200
+    # A change could hand this client a pending note from the previous scope.
+    for change in ({"thought_tags": ["other"]}, {"thought_tags": None}, {"thought_tag_groups": [{"tags": ["team"]}]}):
+        assert (await api_client.post(url, json={"session": change})).status_code == 409
+
+
 async def test_a_second_rewording_of_a_thought_sent_minutes_ago_is_held_back(memory, request_context, monkeypatch):
     """The agent answers at its turn's end: one reworded thought on new memories goes out as a reminder,
     the next one, before any verdict, is a repeat."""
@@ -1095,10 +1141,11 @@ async def test_every_session_endpoint_is_validated_and_a_tag_scoped_caller_is_re
         "search_sessions",
         "update_session",
     ]
-    # A caller confined to some tags would see the whole bank through the watcher's notes.
+    # Client-selected filters cannot authorize a tag-scoped caller to see a conversation log.
     validator.resolve_tag_scope = AsyncMock(return_value=[TagGroupLeaf(tags=["user:dan"], match="any_strict")])
     refused = await api_client.post(f"{base}/s1", json={"messages": [{"id": "2", "role": "user", "content": "x"}]})
     assert refused.status_code == 403 and "tag-scoped caller" in refused.json()["detail"]
+    assert (await api_client.post(f"{base}/s2", json={"session": {"thought_tags": ["user:dan"]}})).status_code == 403
     assert (await api_client.get(f"{base}/s1")).status_code == 403
 
 
@@ -1109,7 +1156,7 @@ def _units_and_chunks(monkeypatch, memory, units: dict[str, dict], chunks: dict[
     async def get_memory_unit(bank_id, memory_id, request_context):
         return units.get(memory_id)
 
-    async def get_chunk(chunk_id, *, request_context):
+    async def get_chunk(chunk_id, *, request_context, tag_groups=None):
         read.append(chunk_id)
         return {"chunk_text": chunks[chunk_id]}
 
@@ -1121,6 +1168,21 @@ def _units_and_chunks(monkeypatch, memory, units: dict[str, dict], chunks: dict[
     monkeypatch.setattr(memory, "get_document", no_documents)
     monkeypatch.setattr(memory, "recall_async", no_documents)
     return read
+
+
+async def test_filtered_thoughts_skip_other_chats_even_through_an_observation(memory, request_context, monkeypatch):
+    from hindsight_api.engine.search.tags import TagGroupLeaf
+
+    units = {
+        "obs": {"tags": ["team"], "source_memory_ids": ["private"]},
+        "private": {"tags": ["other"], "chunk_id": "k1", "document_id": "private-doc"},
+    }
+    note = "Each query creates a fresh query session."
+    read = _units_and_chunks(monkeypatch, memory, units, {"k1": note})
+    source = await memory.sessions._source_of(
+        _bank(), ["private", "obs"], note, request_context, tag_groups=[TagGroupLeaf(tags=["team"])]
+    )
+    assert source is None and read == []
 
 
 async def test_a_note_is_quoted_from_the_chunk_that_states_its_rule(memory, request_context, monkeypatch):
