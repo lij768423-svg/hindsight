@@ -1,4 +1,11 @@
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +16,7 @@ import {
   type SessionAppend,
 } from "./session-events";
 import {
+  deliverSessionNotes,
   emptySyncState,
   sessionOptions,
   sessionsUnsupported,
@@ -374,25 +382,110 @@ describe("syncSession", () => {
     ]);
   });
 
-  it("returns new notes rendered for the agent, and acknowledges them on the next append", async () => {
+  it.each(["codex", "claude-code"])(
+    "%s acknowledges a note only after the hook writes it (#7859)",
+    async (harness) => {
+      const s = session();
+      const note = {
+        seq: 3,
+        text: "Before you change units.py: K is 1024.",
+        source: {
+          document_id: "conversation:old",
+          quote: "K is 1024, never 1000.",
+          mentioned_at: "2026-10-01T10:00:00Z",
+        },
+      };
+      const response = { supported: true as const, thoughts: [note] };
+      const { client, appends } = server([response, response, response]);
+      const sync = () =>
+        syncSession({
+          ...base(s, client),
+          harness,
+          eventsOf: harness === "codex" ? codexEventsOf : claudeEventsOf,
+        });
+      const r = await sync();
+      expect(r.notes).toEqual([
+        `${NOTE_LEAD.replace("thought:", "thought #3:")} Before you change units.py: K is 1024. Source: a past session (2026-10-01) — "K is 1024, never 1000.". Share it with the user in your next message: "${noteCredit(3)} …" if you did or will do something differently because of it, else "${noteDismiss(3)} …; all clear: …" (or "…; already had it: …", or "…; outdated: …" if it is wrong). Thoughts that changed nothing may share one line: "> Hindsight thoughts #3, #… — …; all clear: …"`,
+      ]);
+      // A worker dies without consuming the result. Re-fetching it must not duplicate it.
+      expect((await sync()).notes).toEqual(r.notes);
+      await expect(
+        deliverSessionNotes(s.dir, undefined, async () => {
+          throw new Error("broken pipe");
+        })
+      ).rejects.toThrow("broken pipe");
+      await sync();
+      const emit = vi.fn(async (_text: string) => {});
+      const deliver = () => deliverSessionNotes(s.dir, undefined, emit);
+      expect(await Promise.all([deliver(), deliver()])).toEqual([true, false]);
+      expect(emit.mock.calls).toEqual([[r.notes[0]]]);
+      await sync();
+      expect(appends.map((a) => a.acked_thought)).toEqual([0, 0, 0, 3]);
+      expect(await deliver()).toBe(false);
+    }
+  );
+
+  it("re-fetches a lost inbox without resending transcript lines", async () => {
     const s = session();
-    const note = {
-      seq: 3,
-      text: "Before you change units.py: K is 1024.",
-      source: {
-        document_id: "conversation:old",
-        quote: "K is 1024, never 1000.",
-        mentioned_at: "2026-10-01T10:00:00Z",
+    const response = { supported: true as const, thoughts: [{ seq: 3, text: "Recover me." }] };
+    const { client, appends } = server([response, response]);
+    appendFileSync(s.transcript, prompt("u1", "Fix it."));
+    await syncSession(base(s, client));
+    const file = readdirSync(s.dir).find((name) => name.startsWith("notes-"));
+    if (!file) throw new Error("No inbox");
+    unlinkSync(join(s.dir, file));
+    await syncSession(base(s, client));
+    const emit = vi.fn(async (_text: string) => {});
+    await deliverSessionNotes(s.dir, undefined, emit);
+    expect(emit).toHaveBeenCalledWith(expect.stringContaining("Recover me."));
+    expect(appends.map((a) => [a.acked_thought, a.messages.length])).toEqual([
+      [0, 1],
+      [0, 0],
+    ]);
+  });
+
+  it("merges a response in flight during delivery without replaying the delivered note", async () => {
+    const s = session();
+    const first = { seq: 1, text: "First." };
+    const second = { seq: 2, text: "Second." };
+    const { client, appends } = server([{ supported: true, thoughts: [first] }]);
+    await syncSession(base(s, client));
+    const emit = vi.fn(async (_text: string) => {});
+    const deliver = () => deliverSessionNotes(s.dir, undefined, emit);
+    const racing: SessionClient = {
+      appendSession: async (_id, body) => {
+        expect(body.acked_thought).toBe(0);
+        expect(await deliver()).toBe(true);
+        return { supported: true, thoughts: [second, first] };
       },
     };
-    const { client, appends } = server([{ supported: true, thoughts: [note] }]);
-    appendFileSync(s.transcript, prompt("u1", "Fix it."));
-    const r = await syncSession(base(s, client));
-    expect(r.notes).toEqual([
-      `${NOTE_LEAD.replace("thought:", "thought #3:")} Before you change units.py: K is 1024. Source: a past session (2026-10-01) — "K is 1024, never 1000.". Share it with the user in your next message: "${noteCredit(3)} …" if you did or will do something differently because of it, else "${noteDismiss(3)} …; all clear: …" (or "…; already had it: …", or "…; outdated: …" if it is wrong). Thoughts that changed nothing may share one line: "> Hindsight thoughts #3, #… — …; all clear: …"`,
-    ]);
+    const pending = await syncSession(base(s, racing));
+    expect(pending.notes).toHaveLength(1);
+    expect(pending.notes[0]).toContain("Second.");
+    await deliver();
     await syncSession(base(s, client));
-    expect(appends.map((a) => a.acked_thought)).toEqual([0, 3]);
+    expect(appends.at(-1)?.acked_thought).toBe(2);
+    expect(emit).toHaveBeenCalledTimes(2);
+  });
+
+  it("separates pending notes and delivery receipts across bank changes", async () => {
+    const s = session();
+    const { client, appends } = server([
+      { supported: true, thoughts: [{ seq: 5, text: "In A." }] },
+      { supported: true, thoughts: [{ seq: 1, text: "In B." }] },
+    ]);
+    const sync = (bankId: string) => syncSession({ ...base(s, client), bankId });
+    await sync("a");
+    const emit = vi.fn(async (_text: string) => {});
+    expect(await deliverSessionNotes(s.dir, "b", emit)).toBe(false);
+    await sync("b");
+    await deliverSessionNotes(s.dir, "b", emit);
+    await sync("b");
+    await sync("a");
+    await deliverSessionNotes(s.dir, "a", emit);
+    await sync("a");
+    expect(emit.mock.calls.map(([t]) => t.includes("In A."))).toEqual([false, true]);
+    expect(appends.map((x) => x.acked_thought)).toEqual([0, 0, 1, 0, 5]);
   });
 
   it("does not move past lines a failed append did not deliver", async () => {

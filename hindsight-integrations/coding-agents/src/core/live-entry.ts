@@ -7,8 +7,8 @@
  *  - the hook itself (milliseconds): hand over a note an earlier sync left, as `additionalContext`
  *    next to this tool result, then start this step's sync in a detached background process;
  *  - the background process (`--work`): send the transcript's new lines to the session and stash
- *    the notes it returns (the live session itself runs in Hindsight); the next tool call (or prompt, or
- *    Stop) hands them over. A server without sessions has no live session: the hook stays silent.
+ *    the notes it returns (the live session itself runs in Hindsight); the next tool call or prompt
+ *    hands them over. A server without sessions has no live session: the hook stays silent.
  *
  * Claude Code's own background hooks were tried and do not fit: an `async` hook's context arrives
  * only with the user's next message (never mid-task in `claude -p`), and an `asyncRewake` one is
@@ -28,7 +28,13 @@ import { HindsightClient } from "./hindsight";
 import { describeError } from "./log";
 import { sessionRootDir, stashPendingContext, takePendingContext } from "./session-cache";
 import { SESSION_HARNESSES } from "./session-events";
-import { sessionOptions, sessionsUnsupported, syncSession, type SyncResult } from "./session-sync";
+import {
+  deliverSessionNotes,
+  sessionOptions,
+  sessionsUnsupported,
+  syncSession,
+  type SyncResult,
+} from "./session-sync";
 import { commandHeaders } from "./header-command";
 
 const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
@@ -37,8 +43,8 @@ const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
 export const sessionStateDir = (sessionId: string): string =>
   join(tmpdir(), "hindsight-live", sessionId.replace(/[^\w-]/g, "_"));
 
-/** The pending-context slot the live session's notes wait in until a hook hands them over. */
-export const notesKey = (harness: string): string => `${harness}-live`;
+/** Drain any notes left in the old unnumbered stash by a previous plugin version. */
+const notesKey = (harness: string): string => `${harness}-live`;
 
 interface LiveEvent {
   session_id?: string;
@@ -169,21 +175,60 @@ async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
     ev.retry_until ?? 0
   );
   if (!synced) return;
-  for (const note of synced.notes) stashPendingContext(notesKey(harness), ev.session_id, note);
   if (synced.notes.length) diag(harness, "live_notes", { count: synced.notes.length });
 }
 
-async function main(harness: string): Promise<string | null> {
+/** A completed stdout write is the last handoff we can observe. A hook that dies after
+ * writing but before recording delivery may repeat a note; it must never lose one (#7859). */
+export async function deliverLiveNotes(
+  harness: string,
+  sessionId: string,
+  bankId: string,
+  payload: (notes: string) => unknown
+): Promise<boolean> {
+  const emit = async (notes: string) => {
+    const json = JSON.stringify(payload(notes));
+    await new Promise<void>((resolve, reject) => {
+      // A broken pipe calls the callback and then emits an error event. Keep a listener
+      // for that event so a failed handoff cannot abort the prompt hook.
+      process.stdout.once("error", reject);
+      process.stdout.write(json, (err) => {
+        if (err) return reject(err);
+        process.stdout.off("error", reject);
+        resolve();
+      });
+    });
+    diag(harness, "live_delivered", { chars: notes.length });
+  };
+  const legacy = takePendingContext(notesKey(harness), sessionId);
+  try {
+    if (legacy) {
+      await emit(legacy);
+      return true;
+    }
+    return await deliverSessionNotes(sessionStateDir(sessionId), bankId, emit);
+  } catch (e) {
+    if (legacy) stashPendingContext(notesKey(harness), sessionId, legacy);
+    diag(harness, "live_error", { error: describeError(e) });
+    // No second write: the output may have flushed before the receipt failed.
+    return true;
+  }
+}
+
+async function main(harness: string): Promise<void> {
   // Grok Build runs Claude Code's hooks too (its compatibility layer): not this session's agent.
-  if (process.env.HINDSIGHT_DISABLE_HOOKS || process.env.GROK_HOOK_EVENT) return null;
+  if (process.env.HINDSIGHT_DISABLE_HOOKS || process.env.GROK_HOOK_EVENT) return;
   if (process.argv[2] === "--work") {
     await backgroundSync(harness, JSON.parse(process.env[EVENT_ENV] ?? "{}") as LiveEvent);
-    return null;
+    return;
   }
   const ev = readHookEvent(harness) as LiveEvent | null;
-  if (!ev?.session_id || !liveConfig(harness, ev.cwd ?? process.cwd())) return null;
-  const note = takePendingContext(notesKey(harness), ev.session_id);
-  if (note) diag(harness, "live_delivered", { chars: note.length });
+  if (!ev?.session_id) return;
+  const resolved = liveConfig(harness, ev.cwd ?? process.cwd());
+  if (!resolved) return;
+  await deliverLiveNotes(harness, ev.session_id, resolved.bankId, (additionalContext) => ({
+    hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext },
+  }));
   // A server without sessions answered once: no sync per tool call for the rest of the session.
   if (!sessionsUnsupported(sessionStateDir(ev.session_id)))
     startSync(harness, {
@@ -191,20 +236,11 @@ async function main(harness: string): Promise<string | null> {
       transcript_path: ev.transcript_path,
       cwd: ev.cwd,
     });
-  return note ?? null;
 }
 
 export function runLiveHook(harness: string): void {
   main(harness).then(
-    (note) => {
-      if (note)
-        process.stdout.write(
-          JSON.stringify({
-            hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: note },
-          })
-        );
-      process.exit(0);
-    },
+    () => process.exit(0),
     (e) => {
       // A live-session failure must never reach the agent: stay silent, leave a trail.
       diag(harness, "live_error", { error: describeError(e) });

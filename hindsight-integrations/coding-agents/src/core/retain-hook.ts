@@ -31,14 +31,12 @@ import {
   fileUsageCursorStore,
   orphanedCursors,
   sessionRootDir,
-  stashPendingContext,
-  takePendingContext,
   type OrphanedCursor,
 } from "./session-cache";
 import { SESSION_HARNESSES, type SessionOptions } from "./session-events";
 import { sessionsUnsupported, type SyncResult } from "./session-sync";
 import { turnSessionOptions } from "./session-turns";
-import { notesKey, sessionStateDir, startSync, syncHarnessSession } from "./live-entry";
+import { sessionStateDir, startSync, syncHarnessSession } from "./live-entry";
 import { notesForUser } from "./live";
 import { readClaudeTranscript } from "./transcript";
 import { appendJournalTurn, journalPath, readJournalTranscript } from "./turn-journal";
@@ -440,16 +438,12 @@ export async function runRetainHook(
     // A server that answered 404 (sessions off, or older than them) took nothing: fall through and
     // write this turn back like any other. Returning here lost the turn it was found on.
     if ((synced && !synced.unsupported) || failed) {
-      const notes = [
-        takePendingContext(notesKey(spec.harness), sessionId),
-        ...(synced?.notes ?? []),
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      if (notes) {
-        stashPendingContext(notesKey(spec.harness), sessionId, notes); // the next prompt hands it over
-        if (spec.stopShowsNotes)
-          process.stdout.write(JSON.stringify({ systemMessage: notesForUser(notes) }));
+      // A Stop preview goes to the user, not the model. Leave the synced inbox intact
+      // until a prompt or tool hook writes its additionalContext (#7859).
+      if (spec.stopShowsNotes && synced?.notes.length) {
+        process.stdout.write(
+          JSON.stringify({ systemMessage: notesForUser(synced.notes.join("\n\n")) })
+        );
       }
       await buildRetain({
         harness: spec.harness,
