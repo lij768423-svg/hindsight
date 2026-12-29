@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime
@@ -511,16 +512,49 @@ def test_filtered_probe_timeout_retains_the_unsent_turn_once(
     assert [m["content"] for m in json.loads(item["content"])] == ["User: hello", "Assistant: hi"]
 
 
-@pytest.mark.parametrize("retry_probe_times_out", [False, True])
+@pytest.mark.parametrize("status", [404, 405, 500])
+def test_unfiltered_turn_timeout_falls_back_only_when_sessions_are_unsupported(
+    provider: Callable[..., _Provider], server: _Sessions, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """The server rejects both sends, but the client only receives the second error."""
+    instance, fake = _session_provider(provider, server)
+    server.status = status
+
+    def lose_first_error(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if len(server.bodies) > 1:
+                raise
+            exc.close()
+            raise TimeoutError("first reply lost") from exc
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_first_error)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    first, retry = server.bodies
+    assert first["messages"] and first["messages"] == retry["messages"]
+    assert "thought_tag_groups" not in first["session"]
+    if status == 500:
+        assert fake.retains == []
+    else:
+        assert len(fake.retains) == 1
+        (item,) = fake.retains[0]["items"]
+        assert [m["content"] for m in json.loads(item["content"])] == ["User: hello", "Assistant: hi"]
+
+
+@pytest.mark.parametrize("retry_probe_status", [200, None, 404, 405], ids=["ok", "timeout", "404", "405"])
 def test_filtered_turn_timeout_never_retains_twice(
-    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, retry_probe_times_out: bool
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, retry_probe_status: int | None
 ) -> None:
     """A retry that only got as far as the probe cannot rule out the first turn having landed."""
     instance, fake = filtered_provider
 
     def lose_turn_reply(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
         response = urllib.request.urlopen(req, timeout=timeout)
-        if server.bodies[-1]["messages"] or (retry_probe_times_out and len(server.bodies) > 1):
+        if server.bodies[-1]["messages"] or (retry_probe_status is None and len(server.bodies) > 1):
+            server.status = retry_probe_status or 200
             response.close()
             raise TimeoutError("reply lost")
         return response
@@ -531,7 +565,7 @@ def test_filtered_turn_timeout_never_retains_twice(
 
     turns = [b for b in server.bodies if b["messages"]]
     assert len(server.bodies) - len(turns) == 2
-    assert len(turns) == (1 if retry_probe_times_out else 2)
+    assert len(turns) == (2 if retry_probe_status == 200 else 1)
     assert all(t["session"]["thought_tag_groups"] == [{"tags": ["work"], "match": "any"}] for t in turns)
     assert turns[0]["messages"] == turns[-1]["messages"]
     assert fake.retains == []

@@ -2865,7 +2865,9 @@ class HindsightMemoryProvider(MemoryProvider):
         for attempt in range(2):
             try:
                 result = link.append(batch, turn_end=True)
-                return result.supported or may_have_landed
+                # Without filters, unsupported means the turn endpoint returned 404/405.
+                # With filters, the retry may only have probed after a successful delivery.
+                return result.supported or (may_have_landed and self._thought_tag_groups() is not None)
             except Exception as exc:
                 if not _session_never_stored(exc):
                     may_have_landed = True
