@@ -62,6 +62,7 @@ from ..db_utils import acquire_with_retry, escape_like
 from ..llm_trace import new_trace_context, reset_trace_context, set_trace_context
 from ..llm_wrapper import sanitize_value
 from ..schema import fq_table
+from ..search.tags import TagGroup, tags_satisfy_groups
 from ..token_encoding import count_tokens
 from . import watch as W
 from .models import (
@@ -296,6 +297,21 @@ def _settings_of(
     if opts is None:
         return current
     update = {k: v for k in _SETTING_FIELDS if (v := getattr(opts, k, None)) is not None}
+    if isinstance(opts, SessionOptions):
+        # A different filter must not see old unacked notes or checks already in flight.
+        # The first insert stores the scope and the locked re-read checks concurrent creators.
+        if stored is None:
+            update.update(
+                thought_tags=opts.thought_tags,
+                thought_tags_match=opts.thought_tags_match,
+                thought_tag_groups=opts.thought_tag_groups,
+            )
+        elif opts.model_fields_set & {"thought_tags", "thought_tag_groups"} or opts.thought_tags_match != "any":
+            # A generated client may send the default match mode even for a write-only update.
+            if opts.read_groups() != current.read_groups():
+                raise OperationValidationError(
+                    "Thought filters are fixed. Start a new session to change them.", status_code=409
+                )
     return current.model_copy(update=update)
 
 
@@ -620,8 +636,8 @@ class SessionService:
     ) -> None:
         """Tenant, then the operation validator's read or write hook, then refuse a tag-scoped caller.
 
-        Refused rather than narrowed: the watcher's reflect searches the whole bank, so a note could
-        carry a memory outside the caller's tags, and the log holds whatever the client sent.
+        A session's optional read filters are client preferences. They cannot authorize access
+        to the conversation log, which contains whatever the client sent.
         """
         engine = self._engine
         await engine._authenticate_tenant(request_context)
@@ -1026,7 +1042,7 @@ class SessionService:
                 async with conn.transaction():
                     row = await conn.fetchrow(
                         f"""
-                        SELECT watch_state, request_file, pending_since, last_event_at, now() AS db_now
+                        SELECT settings, watch_state, request_file, pending_since, last_event_at, now() AS db_now
                         FROM {fq_table("sessions")}
                         WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                         """,
@@ -1042,6 +1058,7 @@ class SessionService:
                         # Not yet: the sync comes back once the session settles. A deferral is not a
                         # failed attempt, and appends meanwhile fold into this same operation.
                         return settle
+                    settings = _settings_of(None, conn.parse_json(row["settings"]))
                     moment = W.take_moment(state)
                     skip = W.skip_reason(state, moment) if moment else None
                     await conn.execute(
@@ -1077,7 +1094,7 @@ class SessionService:
                 return None
             if skip:
                 continue
-            await self._check(bank_id, session_id, moment, state, rc)
+            await self._check(bank_id, session_id, moment, state, rc, settings)
         return None
 
     @staticmethod
@@ -1125,6 +1142,7 @@ class SessionService:
         m: W.Moment,
         state: W.WatchState,
         rc: RequestContext,
+        settings: SessionSettings,
     ) -> None:
         from ..memory_engine import Budget
 
@@ -1159,12 +1177,17 @@ class SessionService:
             # seven sde-bench regressions, those alone missed decisions that sat only in the raw facts
             # and source documents (listmerge). Mental models stay out: a coding bank's pages are long
             # project summaries that held none of those rules, pasted whole into every answer call.
+            # Resolve fuzzy leaves once so reflection and its source quotes use the same vocabulary.
+            groups = await self._engine._resolve_fuzzy_tag_groups(bank_id, settings.thought_tag_groups)
             result = await asyncio.wait_for(
                 self._engine.reflect_async(
                     bank_id=bank_id,
                     query=asked,
                     context=context,
                     budget=Budget.LOW,
+                    tags=settings.thought_tags,
+                    tags_match=settings.thought_tags_match,
+                    tag_groups=groups,
                     max_tokens=REFLECT_MAX_TOKENS,
                     abstain=True,
                     exclude_mental_models=True,
@@ -1226,7 +1249,9 @@ class SessionService:
             ):
                 outcome = "repeat"
             else:
-                source = await self._source_of(bank_id, memory_ids, text, rc, seen=context)
+                source = await self._source_of(
+                    bank_id, memory_ids, text, rc, seen=context, tag_groups=groups or settings.read_groups()
+                )
                 outcome = "thought"
         record = MomentRecord(
             at=_now(),
@@ -1383,7 +1408,14 @@ class SessionService:
         return False
 
     async def _source_of(
-        self, bank_id: str, memory_ids: list[str], note: str, rc: RequestContext, seen: str = ""
+        self,
+        bank_id: str,
+        memory_ids: list[str],
+        note: str,
+        rc: RequestContext,
+        seen: str = "",
+        *,
+        tag_groups: list[TagGroup] | None = None,
     ) -> SourcePick | None:
         """Where the note comes from, so the reader can check it: the sentence that backs the note best
         (verbatim) among the chunks the note's memories were extracted from; the newest on a tie.
@@ -1396,7 +1428,9 @@ class SessionService:
             return None
         try:
             used = [
-                m for m in [await self._engine.get_memory_unit(bank_id, i, request_context=rc) for i in memory_ids] if m
+                m
+                for m in [await self._engine.get_memory_unit(bank_id, i, request_context=rc) for i in memory_ids]
+                if m and tags_satisfy_groups(m.get("tags"), tag_groups)
             ]
 
             def backing(m: dict[str, Any]) -> float:
@@ -1418,14 +1452,25 @@ class SessionService:
                 units = [memory]
                 for sid in (memory.get("source_memory_ids") or [])[:12]:
                     unit = await self._engine.get_memory_unit(bank_id, sid, request_context=rc)
-                    if unit and unit.get("chunk_id") and all(u.get("chunk_id") != unit["chunk_id"] for u in units):
+                    if (
+                        unit
+                        and tags_satisfy_groups(unit.get("tags"), tag_groups)
+                        and unit.get("chunk_id")
+                        and all(u.get("chunk_id") != unit["chunk_id"] for u in units)
+                    ):
                         units.append(unit)
                 units.sort(key=lambda u: str(u.get("mentioned_at") or ""), reverse=True)
                 top_units = top_units or units
                 for unit in units:
                     if not unit.get("chunk_id") or not unit.get("document_id"):
                         continue
-                    chunk = await self._engine.get_chunk(unit["chunk_id"], request_context=rc)
+                    # A shared fact can point at a document outside the read scope. Never
+                    # quote that chunk or expose its document id via the fallback below.
+                    chunk = await self._engine.get_chunk(unit["chunk_id"], request_context=rc, tag_groups=tag_groups)
+                    if tag_groups and (
+                        not chunk or chunk["bank_id"] != bank_id or chunk["document_id"] != unit["document_id"]
+                    ):
+                        continue
                     quote = W.best_sentence(W.readable((chunk or {}).get("chunk_text") or ""), note, seen_words)
                     score = W.quote_score(quote, note) if quote else None
                     if score is not None and (best is None or best.score is None or score > best.score):
@@ -1445,6 +1490,8 @@ class SessionService:
                 if best.score is not None and best.score < MIN_QUOTE_SCORE:
                     best.source.quote = ""
                 return best
+            if tag_groups:
+                return None
             first = next((u for u in top_units if u.get("document_id")), None)
             if first:
                 return SourcePick(

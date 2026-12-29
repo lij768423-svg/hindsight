@@ -140,11 +140,22 @@ carry options update what they set. The four flags can also be changed later
 |---|---|---|
 | `document` | Save the conversation into its document, where memories are extracted (every `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` turn ends, and when idle) | `true` |
 | `thoughts` | Hindsight follows the session and may send thoughts back. Works without `document` | `false` |
+| `thought_tags`, `thought_tags_match` | Restrict what Thoughts reads, including source quotes, as on [reflect](./reflect). `any` and `all` also include untagged memories. Use `any_strict` or `all_strict` to exclude them | no filter, `any` |
+| `thought_tag_groups` | Use [tag groups](./reflect) instead of `thought_tags`. All top-level groups must match | — |
 | `drop_saved_turns` | Delete the turns once they are saved into the document, for a client that only wants the memories | `false` |
 | `index_tool_output` | Make tool outputs searchable. Off, they are still stored and read back, only not searched | `true` |
 | `document_id` | The document it is saved into; fixed once the session exists | `session:<session_id>` |
 | `metadata` | Labels, copied onto the saved document. `harness` names the client (e.g. `claude-code`) and the Control Plane shows its logo | — |
 | `tags`, `context`, `strategy`, `observation_scopes` | Passed to the save's retain, as on [retain](./retain) | the bank's |
+
+Set the read filter when creating the session. To change it, start a new session so pending thoughts
+from the previous scope stay there. Changing the filter on an existing session returns HTTP 409.
+The save's `tags` never restrict reads. A read filter does not grant access to the conversation log,
+so callers with a server-enforced tag scope still cannot use Sessions.
+
+Older servers ignore unknown options. Before relying on a filter, send an empty poll and check for
+the `X-Hindsight-Thought-Filters: 1` response header. A poll creates no session. Discard its thoughts
+and send the chosen options with the first append.
 
 ## Getting thoughts back
 

@@ -330,6 +330,24 @@ async def test_reflect_is_confined(memory, scoped_bank):
 
 
 @pytest.mark.asyncio
+async def test_thought_sources_require_both_the_fact_and_its_document_in_scope(memory, scoped_bank):
+    admin = RequestContext()
+    items = (await memory.list_memory_units(scoped_bank, request_context=admin))["items"]
+    rule = next(i for i in items if "Fridays" in i["text"] and i["fact_type"] == "world")
+    note = "Nobody deploys to production on Fridays."
+    # The fact is shared, but its source includes a private sentence. No quote or fallback document id.
+    assert await memory.sessions._source_of(scoped_bank, [rule["id"]], note, admin, tag_groups=DAN_SCOPE) is None
+    kate_scope = [TagGroupLeaf(tags=["user:kate"])]
+    allowed = await memory.sessions._source_of(scoped_bank, [rule["id"]], note, admin, tag_groups=kate_scope)
+    assert allowed and allowed.source.document_id == "kate-sync" and "Fridays" in allowed.source.quote
+    # Even an explicit filter that matches must never replace a narrower server-side scope.
+    assert (
+        await memory.get_chunk(rule["chunk_id"], request_context=RequestContext(api_key="dan"), tag_groups=kate_scope)
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_recall_chunks_follow_the_document_without_a_validator(memory, scoped_bank):
     """#5030: with no extension at all, a reader's own tag filter gates source text too."""
     memory._operation_validator = None  # the fixture restores the original afterwards

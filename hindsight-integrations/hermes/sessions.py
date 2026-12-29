@@ -18,11 +18,12 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
 from hermes_cli.urllib_security import open_credentialed_url
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +46,17 @@ class AppendResult:
     checking: bool = False
 
 
+class ThoughtTags(BaseModel):
+    tags: list[str]
+    match: str
+
+
+class ThoughtExclusion(BaseModel):
+    exclude: ThoughtTags = Field(serialization_alias="not")
+
+
 class SessionOptions(BaseModel):
-    """How the session is set up (the API's ``session`` field), sent until the first append succeeds."""
+    """How the session is set up (the API's ``session`` field)."""
 
     document_id: str
     # The server's names: ``thoughts`` turns the watcher on, ``document`` saves the turns into memory.
@@ -58,6 +68,7 @@ class SessionOptions(BaseModel):
     context: str | None = None
     strategy: str | None = None
     tags: list[str] | None = None
+    thought_tag_groups: list[ThoughtTags | ThoughtExclusion] | None = None
     observation_scopes: str | list[list[str]] | None = None
 
 
@@ -86,6 +97,10 @@ class _AppendReply(BaseModel):
     checking: bool = False
 
 
+class SessionProbeError(Exception):
+    """The empty filter probe failed before this append could send its messages."""
+
+
 class SessionLink:
     """One Hermes session's link to its Hindsight session. Thoughts are handed over until acknowledged:
     ``take_thoughts`` returns the ones not delivered yet, and the next request acknowledges them."""
@@ -105,6 +120,9 @@ class SessionLink:
         )
         self._api_key = api_key
         self._options: SessionOptions | None = options  # sent until the first append succeeds
+        # A filtered client must reassert its scope if the session gets deleted or
+        # recreated between sends. Never accept a poll from a different scope.
+        self._scoped_options = options if options.thought_tag_groups else None
         self._timeout = timeout
         self._acked = 0
         self._pending: list[SessionThought] = []
@@ -114,23 +132,33 @@ class SessionLink:
     def append(
         self, messages: list[dict[str, Any]] | None = None, *, turn_end: bool = False, timeout: float | None = None
     ) -> AppendResult:
-        body = _AppendBody(
-            messages=messages or [], acked_thought=self._acked, turn_end=turn_end or None, session=self._options
-        )
-        req = urllib.request.Request(self._url, data=body.model_dump_json(exclude_none=True).encode(), method="POST")
-        req.add_header("Content-Type", "application/json")
-        if self._api_key:
-            req.add_header("Authorization", f"Bearer {self._api_key}")
-        try:
-            # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
-            with open_credentialed_url(req, timeout=self._timeout if timeout is None else timeout) as resp:
-                reply = _AppendReply.model_validate_json(resp.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 405):
-                # A server without sessions: the provider goes back to its own per-turn retain.
-                self.supported = False
+        if not self.supported:
+            return AppendResult(supported=False)
+        if self._scoped_options and self._options is not None:
+            # The old endpoint ignores unknown options. Probe without sending a
+            # message or accepting any pending note from a previous context.
+            deadline = monotonic() + timeout if timeout is not None else None
+            try:
+                probe = self._post(_AppendBody(messages=[], acked_thought=0), timeout)
+            except Exception as exc:
+                # Even a lost probe reply is a definite non-send. A lost turn reply is not.
+                raise SessionProbeError(f"filter probe failed: {exc}") from exc
+            if probe is None:
                 return AppendResult(supported=False)
-            raise
+            # The tool hook gives the whole append one budget, including the probe.
+            if deadline is not None:
+                timeout = deadline - monotonic()
+                if timeout <= 0:
+                    raise SessionProbeError("filter probe used the entire send timeout")
+        body = _AppendBody(
+            messages=messages or [],
+            acked_thought=self._acked,
+            turn_end=turn_end or None,
+            session=self._options or self._scoped_options,
+        )
+        reply = self._post(body, timeout)
+        if reply is None:
+            return AppendResult(supported=False)
         self._options = None
         thoughts = [
             SessionThought(
@@ -147,6 +175,34 @@ class SessionLink:
             self._pending += [n for n in thoughts if n.seq not in known]
         return AppendResult(supported=True, thoughts=thoughts, checking=reply.checking)
 
+    def _post(self, body: _AppendBody, timeout: float | None) -> _AppendReply | None:
+        req = urllib.request.Request(
+            self._url, data=body.model_dump_json(exclude_none=True, by_alias=True).encode(), method="POST"
+        )
+        req.add_header("Content-Type", "application/json")
+        if self._api_key:
+            req.add_header("Authorization", f"Bearer {self._api_key}")
+        try:
+            # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
+            with open_credentialed_url(req, timeout=self._timeout if timeout is None else timeout) as resp:
+                if self._scoped_options and resp.headers.get("X-Hindsight-Thought-Filters") != "1":
+                    logger.warning(
+                        "Hindsight: server did not confirm Thoughts tag filters; disabling sessions for this chat"
+                    )
+                    self.supported = False
+                    return None
+                return _AppendReply.model_validate_json(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 409 and self._scoped_options:
+                logger.warning("Hindsight: session filter conflict; start a new session after changing tag filters")
+                self.supported = False
+                return None
+            if e.code in (404, 405):
+                # A server without sessions: the provider goes back to its own per-turn retain.
+                self.supported = False
+                return None
+            raise
+
     def take_thoughts(self) -> list[SessionThought]:
         """The thoughts not handed over yet: asks the session once (never waits for a running check; a
         thought not back yet reaches the agent on a later tool result or turn). A ``wait_s`` that polled
@@ -158,6 +214,8 @@ class SessionLink:
         """The thoughts earlier requests brought back and not handed over yet, without asking again."""
         with self._lock:
             thoughts, self._pending = self._pending, []
+        if not self.supported:
+            return []
         if thoughts:
             self._acked = max(self._acked, *(n.seq for n in thoughts))
         return thoughts

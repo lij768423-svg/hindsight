@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from ..search.tags import TagGroup, TagGroupLeaf, TagsMatch, tag_filter_active
 
 MessageRole = Literal["user", "assistant", "tool", "system"]
 
@@ -86,7 +88,36 @@ class SessionMessage(BaseModel):
         return v.replace(tzinfo=timezone.utc) if v is not None and v.tzinfo is None else v
 
 
-class SessionOptions(BaseModel):
+class ThoughtFilter(BaseModel):
+    """A session's read filter. Independent of the tags applied to its saved document."""
+
+    thought_tags: list[str] | None = Field(
+        default=None, description="Filter the memories Thoughts reads, as on reflect. Fixed at session creation."
+    )
+    thought_tags_match: TagsMatch = Field(
+        default="any", description="How to match thought_tags. Use exact with [] to read only untagged memories."
+    )
+    thought_tag_groups: list[TagGroup] | None = Field(
+        default=None,
+        description="AND-ed read filters for Thoughts, as on reflect. Mutually exclusive with thought_tags.",
+    )
+
+    @model_validator(mode="after")
+    def _one_filter(self) -> Self:
+        if self.thought_tag_groups is not None and (self.thought_tags is not None or self.thought_tags_match != "any"):
+            raise ValueError("Use either thought_tags with thought_tags_match or thought_tag_groups")
+        return self
+
+    def read_groups(self) -> list[TagGroup] | None:
+        """The same predicate for checking source memories and their documents."""
+        if self.thought_tag_groups:
+            return self.thought_tag_groups
+        if tag_filter_active(self.thought_tags, self.thought_tags_match):
+            return [TagGroupLeaf(tags=self.thought_tags or [], match=self.thought_tags_match)]
+        return None
+
+
+class SessionOptions(ThoughtFilter):
     """How the session is set up. Applied when an append creates the session; later appends that
     carry options update the fields they set."""
 
@@ -210,7 +241,7 @@ class SessionAppendResponse(BaseModel):
     checking: bool = Field(description="A check is queued or running: another thought may still come.")
 
 
-class SessionSettings(BaseModel):
+class SessionSettings(ThoughtFilter):
     """What a session keeps of its options (the `settings` column): the bank's defaults when it was
     created, later appends' options and PATCHes merged over it."""
 

@@ -62,7 +62,16 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
-from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
+from .sessions import (
+    SessionLink,
+    SessionOptions,
+    SessionProbeError,
+    ThoughtExclusion,
+    ThoughtTags,
+    thoughts_block,
+    tool_call_messages,
+    turn_messages,
+)
 from .settings import (
     _DEFAULT_API_URL,
     _DEFAULT_IDLE_TIMEOUT,
@@ -975,9 +984,8 @@ _SESSION_CONTEXT_TIMEOUT = 5.0
 
 
 def _session_never_stored(exc: Exception) -> bool:
-    """A session send the server certainly did not store: an error reply, or no connection at all.
-    A timeout is not one: the server may have stored it."""
-    if isinstance(exc, urllib.error.HTTPError):
+    """A failed probe, an error reply or no connection. A timeout sending content may have landed."""
+    if isinstance(exc, (SessionProbeError, urllib.error.HTTPError)):
         return True
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, ConnectionError)
@@ -2039,6 +2047,8 @@ class HindsightMemoryProvider(MemoryProvider):
     # -- lifecycle ---------------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs) -> None:
+        # A reused provider must not deliver pending notes across chat/filter changes.
+        self._session_link = None
         self._session_id = str(session_id or "").strip()
         self._prefetch_queued = False  # a new session: its first turn queues its own recall
         self._parent_session_id = str(kwargs.get("parent_session_id", "") or "").strip()
@@ -2755,6 +2765,19 @@ class HindsightMemoryProvider(MemoryProvider):
 
     # -- live session --------------------------------------------------------------
 
+    def _thought_tag_groups(self) -> list[ThoughtTags | ThoughtExclusion] | None:
+        """Automatic Thoughts must respect both read policies, including this chat's exclusions."""
+        if not self._thoughts:
+            return None
+        groups: list[ThoughtTags | ThoughtExclusion] = []
+        if self._recall_tags:
+            groups.append(ThoughtTags(tags=self._recall_tags, match=self._recall_tags_match))
+        if self._reflect_tags:
+            groups.append(ThoughtTags(tags=self._reflect_tags, match=self._reflect_tags_match))
+        if self._recall_exclude_tags:
+            groups.append(ThoughtExclusion(exclude=ThoughtTags(tags=self._recall_exclude_tags, match="any_strict")))
+        return groups or None
+
     def _session(self) -> SessionLink | None:
         """The live session link, when session mode is on and the server has sessions."""
         if not self._sessions_api or self._mode == "disabled" or not self._session_id:
@@ -2772,6 +2795,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 context=self._retain_context,
                 strategy=self._retain_strategy or None,
                 tags=self._tags or None,
+                thought_tag_groups=self._thought_tag_groups(),
                 observation_scopes=self._observation_scopes or None,
             )
             self._session_link = SessionLink(
@@ -2835,20 +2859,25 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
         batch = [] if turn.skipped else _stamped(turn.messages)
-        try:
+        # Retry once with the same ids. A failed retry probe says nothing about whether
+        # the first attempt stored the turn, so keep any uncertainty across attempts.
+        may_have_landed = False
+        for attempt in range(2):
             try:
-                link.append(batch, turn_end=True)
-            except Exception:
-                link.append(batch, turn_end=True)  # once more: the messages carry ids, a resend is safe
-        except Exception as exc:
-            if _session_never_stored(exc):
-                # Refused or unreachable: the turn is retained the old way instead of being lost.
-                logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
-                return False
-            # A timeout may have landed: retaining it per turn too would store the turn twice.
-            logger.warning("Hindsight session: turn may not have been sent: %s", exc)
-        # A server without sessions said so on this append: the turn is retained the old way.
-        return link.supported
+                result = link.append(batch, turn_end=True)
+                # Without filters, unsupported means the turn endpoint returned 404/405.
+                # With filters, the retry may only have probed after a successful delivery.
+                return result.supported or (may_have_landed and self._thought_tag_groups() is not None)
+            except Exception as exc:
+                if not _session_never_stored(exc):
+                    may_have_landed = True
+                if attempt == 0:
+                    continue
+                if may_have_landed:
+                    logger.warning("Hindsight session: turn may not have been sent: %s", exc)
+                else:
+                    logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
+        return may_have_landed
 
     def on_tool_result(
         self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any

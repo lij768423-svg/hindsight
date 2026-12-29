@@ -8,21 +8,29 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
 import threading
+import urllib.error
 import urllib.request
+from collections.abc import Callable
+from datetime import datetime
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import Mock
 
 import pytest
 
 import hindsight_hermes as plugin
+from conftest import FakeClient
 
 
 class _Sessions:
+    url: str
+
     def __init__(self, status: int = 200) -> None:
         self.bodies: list[dict] = []
         self.thoughts: list[dict] = []
         self.status = status
+        self.filters_supported = True
 
 
 @pytest.fixture
@@ -43,6 +51,8 @@ def server():
             }
             data = json.dumps(out).encode()
             self.send_response(200)
+            if state.filters_supported:
+                self.send_header("X-Hindsight-Thought-Filters", "1")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -434,3 +444,213 @@ def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, serv
     assert len(server.bodies) == 1
     assert [r["bank_id"] for r in client.retains] == ["shared"]
     assert "Fix the rounding" in client.retains[0]["items"][0]["content"]
+
+
+def test_thought_filters_follow_chat_without_changing_save_tags(provider, server):
+    cfg = {
+        "sessions_api": True,
+        "thoughts": True,
+        "api_url": server.url,
+        "bank_id": "team",
+        "retain_tags": ["save"],
+        "recall_tags": ["default"],
+        "reflect_tags": ["project"],
+        "reflect_tags_match": "all_strict",
+        "chats": {"telegram/-42": {"recall_tags": ["chat:{chat}"], "recall_exclude_tags": ["draft"]}},
+    }
+    instance, _ = provider(cfg, platform="telegram", chat_id="-42")
+    instance.on_turn_start(1, "What is the shipping policy?")
+    instance.sync_turn("What is the shipping policy?", "Next day.")
+    instance.shutdown()
+    probe, start, end = server.bodies
+    assert probe["messages"] == [] and "session" not in probe
+    assert start["session"]["thought_tag_groups"] == [
+        {"tags": ["chat:-42"], "match": "any"},
+        {"tags": ["project"], "match": "all_strict"},
+        {"not": {"tags": ["draft"], "match": "any_strict"}},
+    ]
+    assert "save" in start["session"]["tags"]
+    assert end["session"]["thought_tag_groups"] == start["session"]["thought_tag_groups"]
+
+
+_Provider = tuple[plugin.HindsightMemoryProvider, FakeClient]
+
+
+@pytest.fixture
+def filtered_provider(provider: Callable[..., _Provider], server: _Sessions) -> _Provider:
+    return provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_tags": ["work"],
+            "retain_tags": ["save"],
+        }
+    )
+
+
+def test_filtered_probe_timeout_retains_the_unsent_turn_once(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, fake = filtered_provider
+
+    def lose_reply(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        with urllib.request.urlopen(req, timeout=timeout):
+            raise TimeoutError("probe reply lost")
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_reply)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    assert len(server.bodies) == 2  # initial attempt and retry
+    assert all(b["messages"] == [] and "session" not in b for b in server.bodies)
+    assert len(fake.retains) == 1
+    assert fake.retains[0]["bank_id"] == "team"
+    (item,) = fake.retains[0]["items"]
+    assert "save" in item["tags"] and "work" not in item["tags"]
+    assert [m["content"] for m in json.loads(item["content"])] == ["User: hello", "Assistant: hi"]
+
+
+@pytest.mark.parametrize("status", [404, 405, 500])
+def test_unfiltered_turn_timeout_falls_back_only_when_sessions_are_unsupported(
+    provider: Callable[..., _Provider], server: _Sessions, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """The server rejects both sends, but the client only receives the second error."""
+    instance, fake = _session_provider(provider, server)
+    server.status = status
+
+    def lose_first_error(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if len(server.bodies) > 1:
+                raise
+            exc.close()
+            raise TimeoutError("first reply lost") from exc
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_first_error)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    first, retry = server.bodies
+    assert first["messages"] and first["messages"] == retry["messages"]
+    assert "thought_tag_groups" not in first["session"]
+    if status == 500:
+        assert fake.retains == []
+    else:
+        assert len(fake.retains) == 1
+        (item,) = fake.retains[0]["items"]
+        assert [m["content"] for m in json.loads(item["content"])] == ["User: hello", "Assistant: hi"]
+
+
+@pytest.mark.parametrize("retry_probe_status", [200, None, 404, 405], ids=["ok", "timeout", "404", "405"])
+def test_filtered_turn_timeout_never_retains_twice(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, retry_probe_status: int | None
+) -> None:
+    """A retry that only got as far as the probe cannot rule out the first turn having landed."""
+    instance, fake = filtered_provider
+
+    def lose_turn_reply(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        response = urllib.request.urlopen(req, timeout=timeout)
+        if server.bodies[-1]["messages"] or (retry_probe_status is None and len(server.bodies) > 1):
+            server.status = retry_probe_status or 200
+            response.close()
+            raise TimeoutError("reply lost")
+        return response
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_turn_reply)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    turns = [b for b in server.bodies if b["messages"]]
+    assert len(server.bodies) - len(turns) == 2
+    assert len(turns) == (2 if retry_probe_status == 200 else 1)
+    assert all(t["session"]["thought_tag_groups"] == [{"tags": ["work"], "match": "any"}] for t in turns)
+    assert turns[0]["messages"] == turns[-1]["messages"]
+    assert fake.retains == []
+
+
+@pytest.mark.parametrize("elapsed", [1.5, 2.0])
+def test_filtered_tool_send_shares_its_timeout_with_the_probe(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, elapsed: float
+) -> None:
+    instance, _ = filtered_provider
+    # The prompt failed before the first successful append, so the tool still needs a probe.
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.sessions, "open_credentialed_url", Mock(side_effect=TimeoutError))
+        instance.on_turn_start(1, "What is in .env?")
+
+    opener = Mock(wraps=urllib.request.urlopen)
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", opener)
+    monkeypatch.setattr(plugin.sessions, "monotonic", Mock(side_effect=[10.0, 10.0 + elapsed]), raising=False)
+    instance.on_tool_result("read_file", {}, "output", tool_call_id="c1")
+    timeouts = [call.kwargs["timeout"] for call in opener.call_args_list]
+    instance.sync_turn("What is in .env?", "It holds one key.", messages=_TOOL_TURN)
+    instance.shutdown()
+
+    assert timeouts == ([2.0, 0.5] if elapsed < 2.0 else [2.0])
+    assert server.bodies[0]["messages"] == []
+    # If the budget ran out, turn end picks up the unsent tool call.
+    assert [_ids(b["messages"]) for b in server.bodies if b["messages"]] == (
+        [["t1:call:c1", "t1:result:c1"], ["t1:0", "t1:3"]] if elapsed < 2.0 else [["t1:0", "t1:1", "t1:2", "t1:3"]]
+    )
+
+
+def test_filtered_session_does_not_send_messages_to_a_legacy_watcher(provider, server, caplog):
+    server.filters_supported = False
+    server.thoughts = [{"seq": 1, "text": "Out of scope"}]
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_exclude_tags": "other",
+        }
+    )
+    instance.on_turn_start(1, "What is the shipping policy?")
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    instance.sync_turn("What is the shipping policy?", "Next day.")
+    instance.shutdown()
+    assert len(server.bodies) == 1 and server.bodies[0]["messages"] == []
+    assert "did not confirm Thoughts tag filters" in caplog.text
+    assert fake.retains
+
+
+def test_filtered_session_drops_a_reply_if_the_server_loses_support(provider, server):
+    instance, _ = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "reflect_tags": ["work"],
+            "auto_retain": False,
+        }
+    )
+    server.thoughts = [{"seq": 1, "text": "Buffered before the downgrade"}]
+    instance.on_turn_start(1, "What is the shipping policy?")
+    server.filters_supported = False
+    server.thoughts = [{"seq": 1, "text": "Out of scope"}]
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    assert instance._session() is None
+    instance.shutdown()
+
+
+def test_a_changed_filter_cannot_resume_the_old_sessions_thoughts(provider, server, caplog):
+    instance, _ = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_tags": ["work"],
+        }
+    )
+    instance.on_turn_start(1, "What is the shipping policy?")
+    server.status = 409
+    assert instance.on_tool_result("read", {}, "result", tool_call_id="c1") is None
+    assert instance._session() is None
+    assert "start a new session" in caplog.text
+    instance.shutdown()
