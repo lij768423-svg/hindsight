@@ -8,17 +8,23 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
 import threading
 import urllib.request
+from collections.abc import Callable
+from datetime import datetime
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import Mock
 
 import pytest
 
 import hindsight_hermes as plugin
+from conftest import FakeClient
 
 
 class _Sessions:
+    url: str
+
     def __init__(self, status: int = 200) -> None:
         self.bodies: list[dict] = []
         self.thoughts: list[dict] = []
@@ -464,6 +470,97 @@ def test_thought_filters_follow_chat_without_changing_save_tags(provider, server
     ]
     assert "save" in start["session"]["tags"]
     assert end["session"]["thought_tag_groups"] == start["session"]["thought_tag_groups"]
+
+
+_Provider = tuple[plugin.HindsightMemoryProvider, FakeClient]
+
+
+@pytest.fixture
+def filtered_provider(provider: Callable[..., _Provider], server: _Sessions) -> _Provider:
+    return provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "team",
+            "recall_tags": ["work"],
+            "retain_tags": ["save"],
+        }
+    )
+
+
+def test_filtered_probe_timeout_retains_the_unsent_turn_once(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, fake = filtered_provider
+
+    def lose_reply(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        with urllib.request.urlopen(req, timeout=timeout):
+            raise TimeoutError("probe reply lost")
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_reply)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    assert len(server.bodies) == 2  # initial attempt and retry
+    assert all(b["messages"] == [] and "session" not in b for b in server.bodies)
+    assert len(fake.retains) == 1
+    assert fake.retains[0]["bank_id"] == "team"
+    (item,) = fake.retains[0]["items"]
+    assert "save" in item["tags"] and "work" not in item["tags"]
+    assert [m["content"] for m in json.loads(item["content"])] == ["User: hello", "Assistant: hi"]
+
+
+@pytest.mark.parametrize("retry_probe_times_out", [False, True])
+def test_filtered_turn_timeout_never_retains_twice(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, retry_probe_times_out: bool
+) -> None:
+    """A retry that only got as far as the probe cannot rule out the first turn having landed."""
+    instance, fake = filtered_provider
+
+    def lose_turn_reply(req: urllib.request.Request, *, timeout: float) -> HTTPResponse:
+        response = urllib.request.urlopen(req, timeout=timeout)
+        if server.bodies[-1]["messages"] or (retry_probe_times_out and len(server.bodies) > 1):
+            response.close()
+            raise TimeoutError("reply lost")
+        return response
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", lose_turn_reply)
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    turns = [b for b in server.bodies if b["messages"]]
+    assert len(server.bodies) - len(turns) == 2
+    assert len(turns) == (1 if retry_probe_times_out else 2)
+    assert all(t["session"]["thought_tag_groups"] == [{"tags": ["work"], "match": "any"}] for t in turns)
+    assert turns[0]["messages"] == turns[-1]["messages"]
+    assert fake.retains == []
+
+
+@pytest.mark.parametrize("elapsed", [1.5, 2.0])
+def test_filtered_tool_send_shares_its_timeout_with_the_probe(
+    filtered_provider: _Provider, server: _Sessions, monkeypatch: pytest.MonkeyPatch, elapsed: float
+) -> None:
+    instance, _ = filtered_provider
+    # The prompt failed before the first successful append, so the tool still needs a probe.
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.sessions, "open_credentialed_url", Mock(side_effect=TimeoutError))
+        instance.on_turn_start(1, "What is in .env?")
+
+    opener = Mock(wraps=urllib.request.urlopen)
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", opener)
+    monkeypatch.setattr(plugin.sessions, "monotonic", Mock(side_effect=[10.0, 10.0 + elapsed]), raising=False)
+    instance.on_tool_result("read_file", {}, "output", tool_call_id="c1")
+    timeouts = [call.kwargs["timeout"] for call in opener.call_args_list]
+    instance.sync_turn("What is in .env?", "It holds one key.", messages=_TOOL_TURN)
+    instance.shutdown()
+
+    assert timeouts == ([2.0, 0.5] if elapsed < 2.0 else [2.0])
+    assert server.bodies[0]["messages"] == []
+    # If the budget ran out, turn end picks up the unsent tool call.
+    assert [_ids(b["messages"]) for b in server.bodies if b["messages"]] == (
+        [["t1:call:c1", "t1:result:c1"], ["t1:0", "t1:3"]] if elapsed < 2.0 else [["t1:0", "t1:1", "t1:2", "t1:3"]]
+    )
 
 
 def test_filtered_session_does_not_send_messages_to_a_legacy_watcher(provider, server, caplog):

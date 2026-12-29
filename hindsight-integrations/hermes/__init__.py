@@ -65,6 +65,7 @@ from .embedded import (
 from .sessions import (
     SessionLink,
     SessionOptions,
+    SessionProbeError,
     ThoughtExclusion,
     ThoughtTags,
     thoughts_block,
@@ -983,9 +984,8 @@ _SESSION_CONTEXT_TIMEOUT = 5.0
 
 
 def _session_never_stored(exc: Exception) -> bool:
-    """A session send the server certainly did not store: an error reply, or no connection at all.
-    A timeout is not one: the server may have stored it."""
-    if isinstance(exc, urllib.error.HTTPError):
+    """A failed probe, an error reply or no connection. A timeout sending content may have landed."""
+    if isinstance(exc, (SessionProbeError, urllib.error.HTTPError)):
         return True
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, ConnectionError)
@@ -2859,20 +2859,23 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
         batch = [] if turn.skipped else _stamped(turn.messages)
-        try:
+        # Retry once with the same ids. A failed retry probe says nothing about whether
+        # the first attempt stored the turn, so keep any uncertainty across attempts.
+        may_have_landed = False
+        for attempt in range(2):
             try:
-                link.append(batch, turn_end=True)
-            except Exception:
-                link.append(batch, turn_end=True)  # once more: the messages carry ids, a resend is safe
-        except Exception as exc:
-            if _session_never_stored(exc):
-                # Refused or unreachable: the turn is retained the old way instead of being lost.
-                logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
-                return False
-            # A timeout may have landed: retaining it per turn too would store the turn twice.
-            logger.warning("Hindsight session: turn may not have been sent: %s", exc)
-        # A server without sessions said so on this append: the turn is retained the old way.
-        return link.supported
+                result = link.append(batch, turn_end=True)
+                return result.supported or may_have_landed
+            except Exception as exc:
+                if not _session_never_stored(exc):
+                    may_have_landed = True
+                if attempt == 0:
+                    continue
+                if may_have_landed:
+                    logger.warning("Hindsight session: turn may not have been sent: %s", exc)
+                else:
+                    logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
+        return may_have_landed
 
     def on_tool_result(
         self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any

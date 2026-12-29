@@ -18,6 +18,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
@@ -96,6 +97,10 @@ class _AppendReply(BaseModel):
     checking: bool = False
 
 
+class SessionProbeError(Exception):
+    """The empty filter probe failed before this append could send its messages."""
+
+
 class SessionLink:
     """One Hermes session's link to its Hindsight session. Thoughts are handed over until acknowledged:
     ``take_thoughts`` returns the ones not delivered yet, and the next request acknowledges them."""
@@ -132,8 +137,19 @@ class SessionLink:
         if self._scoped_options and self._options is not None:
             # The old endpoint ignores unknown options. Probe without sending a
             # message or accepting any pending note from a previous context.
-            if self._post(_AppendBody(messages=[], acked_thought=0), timeout) is None:
+            deadline = monotonic() + timeout if timeout is not None else None
+            try:
+                probe = self._post(_AppendBody(messages=[], acked_thought=0), timeout)
+            except Exception as exc:
+                # Even a lost probe reply is a definite non-send. A lost turn reply is not.
+                raise SessionProbeError(f"filter probe failed: {exc}") from exc
+            if probe is None:
                 return AppendResult(supported=False)
+            # The tool hook gives the whole append one budget, including the probe.
+            if deadline is not None:
+                timeout = deadline - monotonic()
+                if timeout <= 0:
+                    raise SessionProbeError("filter probe used the entire send timeout")
         body = _AppendBody(
             messages=messages or [],
             acked_thought=self._acked,
