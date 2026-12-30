@@ -172,17 +172,21 @@ THOUGHT_CREDIT = "> **Thanks to Hindsight thought #<number>**,"
 THOUGHT_DISMISS = "> Hindsight thought #<number> —"
 
 
-def thoughts_block(thoughts: list[SessionThought]) -> str:
-    """The thoughts as the context block the agent reads before its turn."""
+def thoughts_block(thoughts: list[SessionThought], *, quiet: bool = False) -> str:
+    """Render thoughts for either delivery path, without changing the delivery cursor."""
     lines = [
         "# Hindsight live session",
         "Thoughts from this project's memory about what you are doing now. Check the quoted source before acting on one.",
-        # The same credit the plugin's recall asks for, so the user sees memory at work.
-        "Tell the user about every thought, one line each, naming it by its number: one that shaped what you do, starting with "
-        f'"{THOUGHT_CREDIT} <what it told you>"; one you did not need, starting with '
-        f'"{THOUGHT_DISMISS} <what it said>; all clear: <why>". '
-        "Never use the first line for a thought you did not use.",
     ]
+    # The server infers usefulness from visible attribution. Delivery is acknowledged
+    # separately by SessionLink, even when a chat opts out of that attribution.
+    if not quiet:
+        lines.append(
+            "Tell the user about every thought, one line each, naming it by its number: one that shaped what you do, starting with "
+            f'"{THOUGHT_CREDIT} <what it told you>"; one you did not need, starting with '
+            f'"{THOUGHT_DISMISS} <what it said>; all clear: <why>". '
+            "Never use the first line for a thought you did not use."
+        )
     for n in thoughts:
         lines.append(f"\n- Hindsight thought #{n.number or n.seq}: {n.text}")
         if n.quote:
