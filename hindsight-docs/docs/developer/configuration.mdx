@@ -2856,6 +2856,11 @@ How Hindsight paces its checks and saves on a [session](./api/sessions). Static 
 |----------|-------------|---------|
 | `HINDSIGHT_API_SESSION_CHECK_QUIET_MS` | A session's moment is checked once the session has been quiet this long, so the agent's steps meanwhile join the same check. The check waits in the queue meanwhile (no worker held). Measured by the database's clock, so it holds whichever server took the append and whichever worker runs the check. | `1000` |
 | `HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS` | ...and at the latest this long after the moment appeared, so a session that never pauses is still checked. | `3000` |
+| `HINDSIGHT_API_SESSION_CHECK_MIN_INTERVAL_MS` | Minimum time between admitted checks in one session, measured by the database. Zero disables the limit. | `0` |
+| `HINDSIGHT_API_SESSION_CHECK_MAX_CONCURRENT` | Maximum checks in flight per engine across sessions. Zero disables the limit. | `0` |
+| `HINDSIGHT_API_SESSION_CHECK_MAX_QUEUED` | Skip a check when more than this many LLM calls are waiting for permits in this process. Zero skips if any are waiting. Running calls do not count. | unset |
+| `HINDSIGHT_API_SESSION_THOUGHT_MAX_AGE_MS` | Skip first delivery of a thought older than this many milliseconds since check start (creation time for legacy records). Zero disables expiry. History and retries of previously delivered notes are preserved. | `0` |
+| `HINDSIGHT_API_LLM_BACKGROUND_PRIORITY` | Comma-separated order of `retain`, `consolidation` and `session_check`, highest first. Include each exactly once. Unset gives all background calls equal priority. | unset |
 | `HINDSIGHT_API_SESSION_IDLE_MS` | A session that has been quiet this long is idle: the turns not yet saved are saved into its document. This covers a client that stops mid-turn. Also measured by the database's clock. | `600000` |
 | `HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS` | With `document` on, a session is saved into its document once this many turns have ended since its last save, and when it goes idle. Each save appends to the document, so saving less often costs less extraction work. | `10` |
 
@@ -2868,6 +2873,34 @@ A new session's flags, when its first append does not set them. **Hierarchical**
 | `HINDSIGHT_API_SESSION_DROP_SAVED_TURNS` | Delete a session's turns once they are saved into its document, for clients that only want the memories. | `false` |
 | `HINDSIGHT_API_SESSION_INDEX_TOOL_OUTPUT` | Make tool outputs searchable. Off, they are still stored and read back, only not searched. | `true` |
 | `HINDSIGHT_API_SESSION_RETENTION_DAYS` | How many days sessions' turns and moments (checks and thoughts) are kept, removed by the maintenance sweep like the LLM request log. A turn not saved into the session's document yet is never removed. The session itself and its counts stay. `0` keeps them forever. **Hierarchical**: a bank can set its own (`session_retention_days`), longer or shorter, and it applies even when the server keeps sessions forever. | `7` |
+
+#### Sharing a single local decode slot
+
+Start with one process running the API and its built-in worker, one active coding session and the following settings. These are starting values for measurement, not throughput guarantees.
+
+```bash
+HINDSIGHT_API_LLM_MAX_CONCURRENT=1
+HINDSIGHT_API_WORKER_MAX_SLOTS=4
+HINDSIGHT_API_WORKER_RETAIN_RESERVED_SLOTS=1
+HINDSIGHT_API_WORKER_CONSOLIDATION_RESERVED_SLOTS=1
+HINDSIGHT_API_SESSION_CHECK_QUIET_MS=2000
+HINDSIGHT_API_SESSION_CHECK_MAX_WAIT_MS=6000
+HINDSIGHT_API_SESSION_CHECK_MIN_INTERVAL_MS=30000
+HINDSIGHT_API_SESSION_CHECK_MAX_CONCURRENT=1
+HINDSIGHT_API_SESSION_CHECK_MAX_QUEUED=0
+HINDSIGHT_API_SESSION_THOUGHT_MAX_AGE_MS=15000
+HINDSIGHT_API_LLM_BACKGROUND_PRIORITY=retain,consolidation,session_check
+```
+
+The worker has two shared slots alongside the two reservations. Worker slots allow tasks to make progress while one is waiting for I/O. They do not add decode capacity. Multiple processes each have their own LLM permits, so use a shared provider-side limit if they serve the same model.
+
+The quiet and max-wait timers coalesce activity. Max wait bounds settling time only. After settling, an over-budget check is skipped, with a reason in session history. This does not discard turns or suppress saves. The queue check samples local waiters at admission and cannot see external clients.
+
+Foreground requests still go first. The priority order applies to waiting background calls at the next permit handoff. Extraction for a save uses the retain class. Other background operations share the highest background tier. A running call cannot be preempted, and sustained higher-priority work can starve lower tiers. Leave the order unset for fair sharing.
+
+A check budgets up to three reflect LLM calls before retries. Measure the total seconds holding the slot per check. For example, at five seconds per check and a 30-second interval, one continuously active session can use about 17% of a slot. To reserve three quarters for other work, start with at most `floor(0.25 × interval_seconds / seconds_per_check)` continuously active sessions per slot. Increase the interval if even one exceeds the budget.
+
+With metrics enabled, compare `hindsight.llm.permit.duration` by operation, scope and phase (`queue` or `service`) for each attempt. Service measures time holding all permits, including any queue inside the provider. `hindsight.session.thought.delivery` measures creation to first server handoff. Its `advanced` label indicates that a later session event already exists, possibly just a tool result. The narrower `after_tool` label indicates a new tool call since the triggering turn. To establish that a specific edit happened first, compare client hook and edit timestamps. The server cannot infer that dependency.
 
 ### Distributed Workers
 

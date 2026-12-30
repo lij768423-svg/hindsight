@@ -166,7 +166,16 @@ class CrossLoopSemaphore:
         self._lock = threading.Lock()
         self._free = value
         self._waiters = _FairQueue()
-        self._background_waiters = _FairQueue()
+        # Same tenant/bank fairness within each priority class. Unconfigured callers
+        # all use the first queue, preserving the original service order.
+        self._background_waiters = [_FairQueue() for _ in range(3)]
+        self._queued = 0
+
+    @property
+    def queued(self) -> int:
+        """Waiting permits, excluding calls already being served."""
+        with self._lock:
+            return self._queued
 
     @property
     def capacity(self) -> int:
@@ -176,12 +185,13 @@ class CrossLoopSemaphore:
     def locked(self) -> bool:
         """True when an acquire would wait, as ``asyncio.Semaphore.locked`` reports it."""
         with self._lock:
-            return not self._free or bool(self._waiters or self._background_waiters)
+            return not self._free or self._queued > 0
 
     async def acquire(
         self,
         *,
         background: bool = False,
+        priority: int = 0,
         tenant: str | None = None,
         bank: str | None = None,
         document: str | None = None,
@@ -191,15 +201,16 @@ class CrossLoopSemaphore:
         ``tenant``, ``bank`` and ``document`` pick the line the waiter joins (see
         ``_FairQueue`` for how lines take turns).
         """
-        queue = self._background_waiters if background else self._waiters
+        queue = self._background_waiters[priority] if background else self._waiters
         with self._lock:
             # Fast path: uncontended acquire never yields. Gated on empty queues,
             # so an arriving task cannot take a permit an earlier waiter is owed.
-            if not self._waiters and not self._background_waiters and self._free:
+            if not self._queued and self._free:
                 self._free -= 1
                 return
             ticket = queue.make_ticket(tenant, bank, document)
             queue.push(ticket)
+            self._queued += 1
 
         delay = _MIN_DELAY
         try:
@@ -215,6 +226,7 @@ class CrossLoopSemaphore:
                     self._hand_on()
                 else:
                     queue.remove(ticket)
+                    self._queued -= 1
             raise
 
     def release(self) -> None:
@@ -236,14 +248,12 @@ class CrossLoopSemaphore:
         but K permits freed at once reach K waiters at once. Claiming would hand out
         one permit per poll tick, draining a burst at ``_MAX_DELAY`` per waiter.
         """
-        if self._waiters:
-            self._waiters.pop().granted = True
-        elif self._background_waiters:
-            # ponytail: background can starve under constant foreground load; add an
-            # every-N-handoffs fairness rule if that shows up in practice.
-            self._background_waiters.pop().granted = True
-        else:
-            self._free += 1
+        for queue in (self._waiters, *self._background_waiters):
+            if queue:
+                self._queued -= 1
+                queue.pop().granted = True
+                return
+        self._free += 1
 
     async def __aenter__(self) -> "CrossLoopSemaphore":
         await self.acquire()

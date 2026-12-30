@@ -172,6 +172,10 @@ class WatchState(BaseModel):
     # The memories the sent notes were built from: a note built only from these is a repeat.
     sent_memories: list[str] = Field(default_factory=list)
     judged: list[str] = Field(default_factory=list)
+    # Milliseconds on the database clock. Kept under the same session lock
+    # as pending, so two workers share the start budget across restarts.
+    last_check_ms: int | None = None
+    last_tool_seq: int = 0
     # The notes the agent set aside: the check is told not to raise them again. In beta one rule the
     # agent had set aside twice ("only my suggestion") came back a third time, reworded each time.
     # By bank-wide number, not by text: the words are on the thought's row in session_moments, and the
