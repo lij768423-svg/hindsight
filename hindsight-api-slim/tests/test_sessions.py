@@ -524,6 +524,44 @@ async def test_a_second_rewording_of_a_thought_sent_minutes_ago_is_held_back(mem
     assert (repeat.repeat_reason, repeat.repeat_of) == ("recent", detail.thoughts[0].number)
 
 
+@pytest.mark.parametrize("poll", [True, False])
+async def test_expired_unsent_note_does_not_suppress_a_later_reminder(memory, request_context, monkeypatch, poll):
+    from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.sessions import service
+
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(service, "_now", lambda: now)
+    monkeypatch.setenv("HINDSIGHT_API_SESSION_THOUGHT_MAX_AGE_MS", "1")
+    clear_config_cache()
+    calls: list[dict] = []
+    source = str(uuid.uuid4())
+    rule = "Before changing rounding.py, remember that half cents round down."
+    reminder = rule if poll else "Use HALF_DOWN for half cents in rounding.py."
+    answers = [(rule, [source]), (reminder, [source]), ("Half cents still round down.", [source])]
+    monkeypatch.setattr(memory, "reflect_async", _reflect_stub(answers, calls))
+    bank, s = _bank(), memory.sessions
+    request = {"id": "1", "role": "user", "text": "Fix the rounding in pay/rounding.py"}
+    await s.append(bank, "s1", _req(request, thoughts=True, document=False), request_context=request_context)
+    now += timedelta(milliseconds=2)
+    assert not (await s.append(bank, "s1", _req(*_edit("1", "HALF_UP")), request_context=request_context)).thoughts
+    detail = await s.get(bank, "s1", request_context=request_context)
+    assert detail.outcomes == {"thought": 2}
+    assert detail.thoughts[0].delivered_at is None
+    assert "ALREADY TOLD ME" not in calls[1]["context"]
+
+    # First delivery via a poll or a regular append. No ack or verdict before the next check.
+    if poll:
+        delivered = await s.append(bank, "s1", _req(), request_context=request_context)
+        assert [(n.seq, n.text) for n in delivered.thoughts] == [(2, reminder)]
+        now += timedelta(milliseconds=2)
+    edit = await s.append(bank, "s1", _req(*_edit("2", "HALF_EVEN")), request_context=request_context)
+    assert [(n.seq, n.text) for n in edit.thoughts] == [(2, reminder)]
+    assert f"ALREADY TOLD ME:\n{reminder}" in calls[2]["context"]
+    detail = await s.get(bank, "s1", request_context=request_context)
+    assert detail.outcomes == {"thought": 2, "repeat": 1}
+    assert detail.recent_moments[-1].repeat_of == detail.thoughts[1].number
+
+
 async def test_a_note_is_delivered_until_acked_and_never_repeated(memory, request_context, monkeypatch):
     calls: list[dict] = []
     m1, m2 = str(uuid.uuid4()), str(uuid.uuid4())

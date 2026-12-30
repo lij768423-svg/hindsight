@@ -131,7 +131,9 @@ def test_delivery_distinguishes_later_messages_from_later_tool_calls(monkeypatch
     now = datetime.now(timezone.utc)
     note = ThoughtLog(seq=1, number=4, text="Rule", trigger="request", memory_ids=[], created_at=now, turn_seq=3)
     for last_seq, last_tool in [(3, 2), (4, 2), (5, 4)]:
-        service._mark_delivery([note.model_copy()], now + timedelta(seconds=2), last_seq, last_tool)
+        service._mark_delivery(
+            [note.model_copy()], now + timedelta(seconds=2), last_seq, WatchState(last_tool_seq=last_tool)
+        )
     assert [c.args for c in collector.record_thought_delivery.call_args_list] == [
         (False, False, 2.0),
         (True, False, 2.0),

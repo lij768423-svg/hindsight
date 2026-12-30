@@ -417,13 +417,15 @@ def _seen_at(m: W.Moment) -> datetime | None:
     return datetime.fromisoformat(m.seen_at) if m.seen_at else None
 
 
-def _mark_delivery(notes: list[ThoughtLog], at: datetime, last_seq: int, last_tool_seq: int) -> None:
+def _mark_delivery(notes: list[ThoughtLog], at: datetime, last_seq: int, state: W.WatchState) -> None:
     # A newer message is observable, but whether a particular edit depended on
     # the thought is known only to the client. Count first delivery, not retries.
     for note in notes:
         note.delivered_at = at
+        # A queued thought may expire unseen. Only a first hand-off counts as something already said.
+        W.record_note(state, note.text, note.memory_ids)
         advanced = note.turn_seq is not None and last_seq > note.turn_seq
-        after_tool = note.turn_seq is not None and last_tool_seq > note.turn_seq
+        after_tool = note.turn_seq is not None and state.last_tool_seq > note.turn_seq
         get_metrics_collector().record_thought_delivery(
             advanced, after_tool, max(0.0, (at - note.created_at).total_seconds())
         )
@@ -514,7 +516,8 @@ async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: date
         session_id,
         since,
     )
-    return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
+    notes = (ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows)
+    return [n for n in notes if n.delivered_at is not None]
 
 
 async def _thoughts_numbered(conn: Any, bank_id: str, numbers: list[int], session_id: str) -> list[ThoughtLog]:
@@ -783,7 +786,7 @@ class SessionService:
             waiting = await _thoughts(conn, bank_id, session_id, after=acked, delivery=True)
             out = _thoughts_after(waiting, acked)
             handed = [n for n in waiting if n.delivered_at is None]
-            _mark_delivery(handed, at, last_seq, state.last_tool_seq)
+            _mark_delivery(handed, at, last_seq, state)
             await _save_thoughts(conn, bank_id, session_id, handed)
             await conn.execute(
                 f"""
@@ -931,8 +934,7 @@ class SessionService:
         async with acquire_with_retry(backend) as conn:
             row = await conn.fetchrow(
                 f"""
-                SELECT acked_thought, last_seq, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
-                       {_json_text(conn, "watch_state", "last_tool_seq")} AS last_tool_seq, checking_since
+                SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending, checking_since
                 FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2
                 """,
                 bank_id,
@@ -944,19 +946,33 @@ class SessionService:
             notes = await _thoughts(conn, bank_id, session_id, after=acked, delivery=True)
             if acked != int(row["acked_thought"]) or any(n.delivered_at is None for n in notes):
                 async with conn.transaction():
+                    # Lock in append order (session, then notes) and merge delivery into the latest state.
+                    current = await conn.fetchrow(
+                        f"SELECT watch_state, last_seq, acked_thought FROM {fq_table('sessions')}"
+                        " WHERE bank_id = $1 AND session_id = $2 FOR UPDATE",
+                        bank_id,
+                        session_id,
+                    )
+                    if current is None:
+                        return SessionAppendResponse(thoughts=[], checking=False)
+                    acked = max(acked, int(current["acked_thought"]))
+                    state = W.WatchState.model_validate(conn.parse_json(current["watch_state"]) or {})
                     notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True, delivery=True)
                     handed = [n for n in notes if n.delivered_at is None]
                     at = _now()
-                    _mark_delivery(handed, at, int(row["last_seq"]), int(row["last_tool_seq"] or 0))
+                    _mark_delivery(handed, at, int(current["last_seq"]), state)
                     await _save_thoughts(conn, bank_id, session_id, handed)
                     await conn.execute(
                         f"""
-                        UPDATE {fq_table("sessions")} SET acked_thought = GREATEST(acked_thought, $3)
+                        UPDATE {fq_table("sessions")} SET acked_thought = $3,
+                            watch_state = CASE WHEN $4 = 1 THEN $5::jsonb ELSE watch_state END
                         WHERE bank_id = $1 AND session_id = $2
                         """,
                         bank_id,
                         session_id,
                         acked,
+                        1 if handed else 0,
+                        state.model_dump_json(),
                     )
             settings = _settings_of(None, conn.parse_json(row["settings"]))
             pending = conn.parse_json(row["pending"]) is not None
@@ -1198,6 +1214,7 @@ class SessionService:
         # What the agent set aside in this session, by thought number: the words come from the thoughts' rows.
         async with acquire_with_retry(await self._engine._get_backend()) as conn:
             aside_notes = await _thoughts_numbered(conn, bank_id, list(state.set_aside), session_id)
+            aside_notes = [n for n in aside_notes if n.delivered_at is not None]
             spent_notes = [
                 n for n in aside_notes if n.feedback is not None and n.feedback.verdict in ("outdated", "all_clear")
             ]
@@ -1340,6 +1357,7 @@ class SessionService:
                     return
                 state = W.WatchState.model_validate(conn.parse_json(row["watch_state"]) or {})
                 notes = await _thoughts(conn, bank_id, session_id) if repeat in ("same_words", "same_memories") else []
+                notes = [n for n in notes if n.delivered_at is not None]
                 number = 0
                 note: ThoughtLog | None = None
                 # Which thought this one repeated, so a reader can open it.
@@ -1355,7 +1373,6 @@ class SessionService:
                         (n.number for n in spent_notes if W.rewords(text, [n.text], W.SPENT_CLAIM)), None
                     )
                 if outcome == "thought":
-                    W.record_note(state, text, memory_ids)
                     # A note's number counts the bank's notes, so "#123" names one note in the bank.
                     # The bank row lock keeps two sessions from taking the same number at once.
                     # ponytail: deleting the session that holds the highest number lets it be given
