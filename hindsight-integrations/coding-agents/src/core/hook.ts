@@ -616,10 +616,10 @@ export async function runHook(
     startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
   }
   if (liveSession && !spec.toolHook) {
-    const delivered = await deliverLiveNotes(spec.harness, liveSession, bankId, (notes) =>
+    const writeAttempted = await deliverLiveNotes(spec.harness, liveSession, bankId, (notes) =>
       spec.emit([notes, output.context].filter(Boolean).join("\n\n"), output.notice, ev)
     );
-    if (delivered) return;
+    if (writeAttempted) return;
   }
   let context = output.context;
   if (context && spec.toolHook && sessionId) {

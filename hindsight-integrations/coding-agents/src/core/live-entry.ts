@@ -179,19 +179,22 @@ async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
 }
 
 /** A completed stdout write is the last handoff we can observe. A hook that dies after
- * writing but before recording delivery may repeat a note; it must never lose one (#7859). */
+ * writing but before recording delivery may repeat a note; it must never lose one (#7859).
+ * Return whether stdout was attempted, so the prompt hook can safely emit its own context. */
 export async function deliverLiveNotes(
   harness: string,
   sessionId: string,
   bankId: string,
   payload: (notes: string) => unknown
 ): Promise<boolean> {
+  let writeAttempted = false;
   const emit = async (notes: string) => {
     const json = JSON.stringify(payload(notes));
     await new Promise<void>((resolve, reject) => {
       // A broken pipe calls the callback and then emits an error event. Keep a listener
       // for that event so a failed handoff cannot abort the prompt hook.
       process.stdout.once("error", reject);
+      writeAttempted = true;
       process.stdout.write(json, (err) => {
         if (err) return reject(err);
         process.stdout.off("error", reject);
@@ -200,8 +203,9 @@ export async function deliverLiveNotes(
     });
     diag(harness, "live_delivered", { chars: notes.length });
   };
-  const legacy = takePendingContext(notesKey(harness), sessionId);
+  let legacy: string | undefined;
   try {
+    legacy = takePendingContext(notesKey(harness), sessionId);
     if (legacy) {
       await emit(legacy);
       return true;
@@ -210,8 +214,8 @@ export async function deliverLiveNotes(
   } catch (e) {
     if (legacy) stashPendingContext(notesKey(harness), sessionId, legacy);
     diag(harness, "live_error", { error: describeError(e) });
-    // No second write: the output may have flushed before the receipt failed.
-    return true;
+    // Inbox failures before stdout leave the prompt free to write. Even a failed write may have flushed.
+    return writeAttempted;
   }
 }
 
