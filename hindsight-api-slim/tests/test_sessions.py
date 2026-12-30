@@ -524,6 +524,44 @@ async def test_a_second_rewording_of_a_thought_sent_minutes_ago_is_held_back(mem
     assert (repeat.repeat_reason, repeat.repeat_of) == ("recent", detail.thoughts[0].number)
 
 
+@pytest.mark.parametrize("ttl", [0, 60_000])
+@pytest.mark.parametrize("reason", ["same_words", "same_memories"])
+async def test_back_to_back_checks_share_a_pending_note(memory, request_context, monkeypatch, ttl, reason):
+    """An edit arrives during reflect. The next check runs in the same sync, before the first poll."""
+    from unittest.mock import AsyncMock
+
+    _env(monkeypatch, "HINDSIGHT_API_SESSION_THOUGHT_MAX_AGE_MS", str(ttl))
+    bank, s = _bank(), memory.sessions
+    monkeypatch.setattr(s, "_queue_sync", AsyncMock())
+    source = str(uuid.uuid4())
+    rule = "Before changing rounding.py, remember that half cents round down."
+    second = rule if reason == "same_words" else "Use HALF_DOWN for half cents in rounding.py."
+    calls: list[dict] = []
+    answer = _reflect_stub([(rule, [source]), (second, [source])], calls)
+
+    async def reflect(**kwargs):
+        result = await answer(**kwargs)
+        if len(calls) == 1:
+            await s.append(bank, "s1", _req(*_edit("1", "HALF_UP")), request_context=request_context)
+        return result
+
+    monkeypatch.setattr(memory, "reflect_async", reflect)
+    request = {"id": "1", "role": "user", "text": "Fix the rounding in pay/rounding.py"}
+    await s.append(bank, "s1", _req(request, thoughts=True, document=False), request_context=request_context)
+    await s.run_sync({"bank_id": bank, "session_id": "s1"})
+    detail = await s.get(bank, "s1", request_context=request_context)
+    state = await _column(memory, bank, "s1", "watch_state")
+    assert not state["sent"] and not state["sent_memories"]
+    assert detail.thoughts[0].delivered_at is None
+    out = await s.append(bank, "s1", _req(), request_context=request_context)
+    assert len(calls) == 2
+    assert [n.text for n in out.thoughts] == [rule]
+    assert detail.outcomes == {"thought": 1, "repeat": 1}
+    assert f"ALREADY TOLD ME:\n{rule}" in calls[1]["context"]
+    repeat = detail.recent_moments[-1]
+    assert (repeat.repeat_reason, repeat.repeat_of) == (reason, detail.thoughts[0].number)
+
+
 @pytest.mark.parametrize("poll", [True, False])
 async def test_expired_unsent_note_does_not_suppress_a_later_reminder(memory, request_context, monkeypatch, poll):
     from hindsight_api.config import clear_config_cache

@@ -504,9 +504,10 @@ async def _thoughts(
     return notes
 
 
-async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: datetime) -> list[ThoughtLog]:
-    """The session's thoughts sent since ``since``: the agent answers at its turn's end, so a thought
-    written minutes ago may not have its verdict yet."""
+async def _recent_thoughts(
+    conn: Any, bank_id: str, session_id: str, since: datetime, pending_seqs: set[int]
+) -> list[ThoughtLog]:
+    """Recent deliveries and thoughts still queued when this check began, even without a verdict."""
     rows = await conn.fetch(
         f"""
         SELECT thought FROM {fq_table("session_moments")}
@@ -517,7 +518,7 @@ async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: date
         since,
     )
     notes = (ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows)
-    return [n for n in notes if n.delivered_at is not None]
+    return [n for n in notes if n.delivered_at is not None or n.seq in pending_seqs]
 
 
 async def _thoughts_numbered(conn: Any, bank_id: str, numbers: list[int], session_id: str) -> list[ThoughtLog]:
@@ -1101,7 +1102,8 @@ class SessionService:
                 async with conn.transaction():
                     row = await conn.fetchrow(
                         f"""
-                        SELECT watch_state, request_file, pending_since, last_event_at, now() AS db_now
+                        SELECT watch_state, request_file, pending_since, last_event_at, now() AS db_now,
+                               acked_thought, thought_count
                         FROM {fq_table("sessions")}
                         WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                         """,
@@ -1137,6 +1139,18 @@ class SessionService:
                         state.model_dump_json(),
                         _now() if moment and not skip else None,
                     )
+                    # Snapshot the queue under the same session lock as watch_state, before a poll
+                    # can move a note from pending to sent. Only augment the in-memory copy after
+                    # saving it: a queued note can suppress this round and still expire before delivery.
+                    pending_seqs: set[int] = set()
+                    if moment and not skip and row["thought_count"] > row["acked_thought"]:
+                        waiting = await _thoughts(
+                            conn, bank_id, session_id, after=int(row["acked_thought"]), delivery=True
+                        )
+                        for note in waiting:
+                            if note.delivered_at is None:
+                                pending_seqs.add(note.seq)
+                                W.record_note(state, note.text, note.memory_ids)
                     if moment and skip:
                         await self._record(
                             conn,
@@ -1159,7 +1173,7 @@ class SessionService:
                 return None
             if skip:
                 continue
-            await self._check(bank_id, session_id, moment, state, rc)
+            await self._check(bank_id, session_id, moment, state, rc, pending_seqs)
         return None
 
     @staticmethod
@@ -1207,6 +1221,7 @@ class SessionService:
         m: W.Moment,
         state: W.WatchState,
         rc: RequestContext,
+        pending_seqs: set[int],
     ) -> None:
         from ..memory_engine import Budget
 
@@ -1219,7 +1234,7 @@ class SessionService:
                 n for n in aside_notes if n.feedback is not None and n.feedback.verdict in ("outdated", "all_clear")
             ]
             recent_notes = await _recent_thoughts(
-                conn, bank_id, session_id, datetime.now(timezone.utc) - timedelta(seconds=W.RECENT_REWORD_S)
+                conn, bank_id, session_id, _now() - timedelta(seconds=W.RECENT_REWORD_S), pending_seqs
             )
         aside = [n.text for n in aside_notes]
         context = W.situation(goal, m, list(state.sent), aside, state.request_file, list(state.earlier_goals))
@@ -1357,7 +1372,7 @@ class SessionService:
                     return
                 state = W.WatchState.model_validate(conn.parse_json(row["watch_state"]) or {})
                 notes = await _thoughts(conn, bank_id, session_id) if repeat in ("same_words", "same_memories") else []
-                notes = [n for n in notes if n.delivered_at is not None]
+                notes = [n for n in notes if n.delivered_at is not None or n.seq in pending_seqs]
                 number = 0
                 note: ThoughtLog | None = None
                 # Which thought this one repeated, so a reader can open it.
