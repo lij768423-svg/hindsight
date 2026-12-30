@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
+import * as live from "./live-entry";
+import * as sync from "./session-sync";
 import { buildHookOutput, runHook } from "./hook";
 import { diagFilePath, readHookEvent } from "./diag";
 import { journalPath, readJournalTranscript } from "./turn-journal";
@@ -1042,6 +1045,59 @@ vi.mock("./diag", async (orig) => ({
   ...(await orig<typeof import("./diag")>()),
   readHookEvent: vi.fn(),
 }));
+
+describe("runHook live inbox failures (#7859)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(["read", "lock", "receipt", "stdout"])(
+    "keeps a single prompt output on %s failure",
+    async (failure) => {
+      const sessionId = `s-7859-${failure}`;
+      const bankId = "hs-test-7859";
+      vi.stubEnv("HINDSIGHT_AUTO_SEED", "false");
+      vi.stubEnv("HINDSIGHT_API_URL", "http://127.0.0.1:9");
+      vi.stubEnv("HINDSIGHT_BANK_ID", bankId);
+      vi.stubEnv("HINDSIGHT_AUTO_INJECT", "recall");
+      // Exercise the handoff with recall already built. Normally thoughts and recall are separate modes.
+      vi.spyOn(await import("./config"), "isLive").mockReturnValue(true);
+      vi.spyOn(live, "startSync").mockImplementation(() => {});
+      vi.mocked(readHookEvent).mockReturnValue({ prompt: MATCHING_PROMPT });
+      const dir = live.sessionStateDir(sessionId);
+      mkdirSync(dir, { recursive: true });
+      const inbox = join(dir, `notes-${createHash("sha1").update(bankId).digest("hex")}.json`);
+      const pending = JSON.stringify({ delivered: 0, pending: [{ seq: 3, text: "Decision X." }] });
+      const original = failure === "read" ? "null" : pending;
+      writeFileSync(inbox, original);
+      if (failure === "lock")
+        vi.spyOn(sync, "deliverSessionNotes").mockRejectedValueOnce(
+          new Error("cannot create lock")
+        );
+      if (failure === "receipt") mkdirSync(`${inbox}.${process.pid}.tmp`);
+      const writes: string[] = [];
+      vi.spyOn(process.stdout, "write").mockImplementation((chunk, cb: unknown) => {
+        writes.push(String(chunk));
+        const error = failure === "stdout" ? new Error("broken pipe") : undefined;
+        if (typeof cb === "function") cb(error);
+        if (error) process.stdout.emit("error", error);
+        return true;
+      });
+      const client = makeClient({ recallObservations: async () => ["RECALLED_MEMORY"] });
+      await runHook(
+        {
+          harness: "codex",
+          parse: () => ({ prompt: MATCHING_PROMPT, cwd: root, sessionId }),
+          emit: (context) => ({ context }),
+        },
+        () => client as never
+      );
+      expect(writes).toHaveLength(1);
+      const { context } = JSON.parse(writes[0]);
+      expect(context).toContain("RECALLED_MEMORY");
+      expect(context.includes("Decision X.")).toBe(failure === "receipt" || failure === "stdout");
+      expect(readFileSync(inbox, "utf8")).toBe(original);
+    }
+  );
+});
 
 describe("runHook prompt cleaning (#6488)", () => {
   const spec = {

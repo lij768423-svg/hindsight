@@ -20,9 +20,10 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  writeFileSync,
+  existsSync,
 } from "node:fs";
 import { join } from "node:path";
+import { writeFileAtomic } from "./session-cache";
 import { conversationDocument } from "./chat";
 import { isLive, type Config } from "./config";
 import { resolveRetainScopes, type HindsightClient } from "./hindsight";
@@ -68,7 +69,7 @@ export type SessionClient = Pick<HindsightClient, "appendSession">;
 export interface SessionSyncState {
   /** Bytes of the transcript already sent. */
   offset: number;
-  /** The last note handed to the hooks to deliver; sent back as `acked_thought`. */
+  /** The last delivered sequence seen by this sync. A new hook can deliver during the append. */
   ack: number;
   /** The changed files last sent, by hash. */
   filesHash: string;
@@ -123,18 +124,90 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
     try {
       closeSync(openSync(path, "wx"));
       return true;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       try {
         if (Date.now() - statSync(path).mtimeMs > STALE_LOCK_MS) {
           rmSync(path, { force: true });
           continue;
         }
       } catch {
+        if (Date.now() >= deadline) return false;
         continue; // released between our two calls: try again at once
       }
       if (Date.now() >= deadline) return false;
       await sleep(50);
     }
+  }
+}
+
+/** Fetching a thought is not delivery (#7859). Keep pending notes and the delivered
+ * watermark together. A crash before an atomic rename can cause a repeat, never a false ack.
+ * Sequence numbers belong to one bank even when the session changes repositories. */
+interface Inbox {
+  delivered: number;
+  pending: { seq: number; text: string }[];
+}
+
+const inboxPath = (dir: string, bankId?: string) => join(dir, `notes-${hash(bankId ?? "")}.json`);
+
+function readInbox(file: string): Inbox {
+  if (!existsSync(file)) return { delivered: 0, pending: [] };
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as Inbox;
+  } catch (error) {
+    // A cleared or torn temp cache must not prevent the next poll. The server
+    // retains the undelivered notes until it receives a receipt.
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { delivered: 0, pending: [] };
+    }
+    throw error;
+  }
+}
+
+/** The sync lock spans network I/O. A separate, short lock lets tool hooks deliver while
+ * an append is in flight and serializes the merge with a concurrent prompt/tool delivery. */
+async function queueNotes(file: string, notes: SessionThought[], cwd: string): Promise<string[]> {
+  if (!notes.length && !existsSync(file)) return [];
+  const rendered = notes.map((note) => ({ seq: note.seq, text: renderNote(note, cwd) }));
+  const claim = file + ".lock";
+  if (!(await lock(claim, LOCK_WAIT_MS))) return []; // unacked: the server will resend
+  try {
+    const inbox = readInbox(file);
+    for (const note of rendered) {
+      if (note.seq > inbox.delivered && !inbox.pending.some((p) => p.seq === note.seq)) {
+        inbox.pending.push(note);
+      }
+    }
+    inbox.pending.sort((a, b) => a.seq - b.seq);
+    if (rendered.length) writeFileAtomic(file, JSON.stringify(inbox));
+    return inbox.pending.map((n) => n.text);
+  } finally {
+    rmSync(claim, { force: true });
+  }
+}
+
+/** Only a successful hook write commits delivery. On error, even a process killed while
+ * writing leaves the full batch on disk and unacknowledged on the server. */
+export async function deliverSessionNotes(
+  dir: string,
+  bankId: string | undefined,
+  emit: (context: string) => Promise<void>
+): Promise<boolean> {
+  const file = inboxPath(dir, bankId);
+  const claim = file + ".lock";
+  if (!existsSync(file) || !(await lock(claim, 0))) return false;
+  try {
+    const { pending } = readInbox(file);
+    if (!pending.length) return false;
+    await emit(pending.map((n) => n.text).join("\n\n"));
+    writeFileAtomic(
+      file,
+      JSON.stringify({ delivered: pending[pending.length - 1].seq, pending: [] })
+    );
+    return true;
+  } finally {
+    rmSync(claim, { force: true });
   }
 }
 
@@ -235,7 +308,7 @@ function readNew(
 }
 
 export interface SyncResult {
-  /** Rendered notes to deliver, oldest first. */
+  /** Pending notes, oldest first, for Stop previews. Only deliverSessionNotes can acknowledge them. */
   notes: string[];
   /** The server has no sessions. */
   unsupported: boolean;
@@ -285,8 +358,11 @@ export async function syncSession(args: {
       // Only what happens from here on goes to the new bank: the offset stays, so the transcript
       // already sent is not sent (and saved, and paid for) a second time.
       if (state.bank) state.opened = false;
+      state.ack = 0;
       state.bank = args.bankId;
     }
+    const inbox = inboxPath(args.dir, state.bank);
+    state.ack = Math.max(state.ack, readInbox(inbox).delivered);
     const read = readNew(
       args.transcriptPath,
       state,
@@ -364,7 +440,7 @@ export async function syncSession(args: {
       );
       if (!r.supported) {
         state.unsupported = true;
-        writeFileSync(stateFile, JSON.stringify(state));
+        writeFileAtomic(stateFile, JSON.stringify(state));
         return { ...none, unsupported: true };
       }
       state.opened = true;
@@ -372,12 +448,11 @@ export async function syncSession(args: {
       for (const n of r.thoughts)
         if (n.seq > state.ack && !notes.some((x) => x.seq === n.seq)) notes.push(n);
     }
-    // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
+    // The server accepted the transcript. A failed queue write must not replay it:
+    // the next append, even an empty poll, asks again for all undelivered notes.
     state.offset = read.offset;
-    notes.sort((a, b) => a.seq - b.seq);
-    if (notes.length) state.ack = notes[notes.length - 1].seq;
-    writeFileSync(stateFile, JSON.stringify(state));
-    return { notes: notes.map((n) => renderNote(n, args.cwd)), unsupported: false, checking };
+    writeFileAtomic(stateFile, JSON.stringify(state));
+    return { notes: await queueNotes(inbox, notes, args.cwd), unsupported: false, checking };
   } finally {
     rmSync(lockFile, { force: true });
   }

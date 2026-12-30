@@ -148,3 +148,54 @@ describe("syncHarnessSession: retainActions (#7588)", () => {
     ]);
   });
 });
+
+describe("delivering a thought to the host (#7859)", () => {
+  it("does not commit a failed stdout write, including a write under backpressure", async () => {
+    const { deliverLiveNotes, sessionStateDir } = await import("./live-entry");
+    const { syncSession } = await import("./session-sync");
+    const sessionId = `s-${Math.random().toString(36).slice(2)}`;
+    const dir = sessionStateDir(sessionId);
+    const acks: number[] = [];
+    const sync = () =>
+      syncSession({
+        dir,
+        cwd: root,
+        harness: "codex",
+        sessionId,
+        bankId: "b",
+        eventsOf: () => [],
+        options: () => ({ thoughts: true }),
+        client: {
+          appendSession: async (_id, body) => {
+            acks.push(body.acked_thought ?? 0);
+            return { supported: true, thoughts: [{ seq: 3, text: "Decision X." }] };
+          },
+        },
+      });
+    const deliver = () =>
+      deliverLiveNotes("codex", sessionId, "b", (additionalContext) => ({ additionalContext }));
+    const writes: string[] = [];
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk, cb: unknown) => {
+      writes.push(String(chunk));
+      const error = writes.length === 1 ? new Error("broken pipe") : undefined;
+      if (typeof cb === "function") cb(error);
+      if (error) process.stdout.emit("error", error);
+      return false;
+    });
+    try {
+      await sync();
+      await deliver();
+      await sync();
+      await deliver();
+      await sync();
+      expect(acks).toEqual([0, 0, 3]);
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).toEqual(writes[1]);
+      expect(JSON.parse(writes[1]).additionalContext).toContain("Decision X.");
+      expect(await deliver()).toBe(false);
+    } finally {
+      write.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

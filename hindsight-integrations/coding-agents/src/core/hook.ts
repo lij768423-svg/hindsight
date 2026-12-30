@@ -55,7 +55,7 @@ import {
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
 import { resolveRecallTags } from "./retain-stamp";
-import { notesKey, startSync } from "./live-entry";
+import { deliverLiveNotes, startSync } from "./live-entry";
 import { commandHeaders } from "./header-command";
 
 export interface HookEventFields {
@@ -550,19 +550,18 @@ export async function runHook(
   // The live session on a session: the request goes to the session at once, so its heads-up
   // check starts while the agent reads its first files rather than at its first tool call; and a
   // note still waiting (written after the last tool call of the previous turn) goes out with it.
-  let liveNotes: string | undefined;
   // Not on Claude Code's `source: "poll_event"` prompt (Code Mode firing the hook again when
   // background code settles, with the code's output as `prompt`): syncing it stored command output
   // as something the user said.
-  if (isLive(cfg, spec.harness) && sessionId && ev.source !== "poll_event") {
+  const liveSession = isLive(cfg, spec.harness) && ev.source !== "poll_event" && sessionId;
+  if (liveSession) {
     const transcriptPath = (ev as { transcript_path?: unknown }).transcript_path;
     startSync(spec.harness, {
-      session_id: sessionId,
+      session_id: liveSession,
       transcript_path: typeof transcriptPath === "string" ? transcriptPath : undefined,
       cwd,
       prompt,
     });
-    liveNotes = takePendingContext(notesKey(spec.harness), sessionId);
   }
   const client = makeClient({
     apiUrl: cfg.apiUrl,
@@ -616,7 +615,13 @@ export async function runHook(
   if (cfg.autoSeed !== false && client.pagesSupported !== false && output.pages.length === 0) {
     startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
   }
-  let context = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;
+  if (liveSession && !spec.toolHook) {
+    const writeAttempted = await deliverLiveNotes(spec.harness, liveSession, bankId, (notes) =>
+      spec.emit([notes, output.context].filter(Boolean).join("\n\n"), output.notice, ev)
+    );
+    if (writeAttempted) return;
+  }
+  let context = output.context;
   if (context && spec.toolHook && sessionId) {
     stashPendingContext(spec.harness, sessionId, context);
     context = undefined;

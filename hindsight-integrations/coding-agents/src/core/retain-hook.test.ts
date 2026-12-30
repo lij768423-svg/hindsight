@@ -9,9 +9,8 @@ import { type RawConfig, resolveConfig } from "./config";
 import type { HindsightClient } from "./hindsight";
 import { buildRetain, replayOrphanedSessions, runRetainHook } from "./retain-hook";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
-import { NOTE_LEAD } from "./live";
-import { notesKey, startSync } from "./live-entry";
-import { takePendingContext } from "./session-cache";
+import { sessionStateDir, startSync } from "./live-entry";
+import { deliverSessionNotes, syncSession } from "./session-sync";
 import { fingerprintTurns, memoryCursorStore, type RetainCursorStore } from "./retain-cursor";
 import { readClaudeTranscript } from "./transcript";
 import { readCodexTranscript } from "./transcript-codex";
@@ -1396,9 +1395,26 @@ describe("runRetainHook with the live session on a session", () => {
     return { retain, makeClient };
   };
 
+  const lateNote = (seq: number, text: string) =>
+    syncSession({
+      sessionId: event().session_id,
+      harness: spec.harness,
+      bankId: "bank",
+      cwd: root,
+      dir: sessionStateDir(event().session_id),
+      eventsOf: () => [],
+      options: () => ({ thoughts: true }),
+      client: { appendSession: async () => ({ supported: true, thoughts: [{ seq, text }] }) },
+    });
+
+  async function nextPrompt() {
+    const emit = vi.fn(async (_notes: string) => {});
+    expect(await deliverSessionNotes(sessionStateDir(event().session_id), "bank", emit)).toBe(true);
+    return emit.mock.calls[0][0];
+  }
+
   it("leaves saving to the session; a late note is shown to the user, never as an error, and waits for the next prompt", async () => {
-    const rendered = `${NOTE_LEAD.replace("thought:", "thought #7:")} K is 1024. Source: git show abc. Share it with the user: …`;
-    syncAnswer = async () => ({ notes: [rendered], unsupported: false });
+    syncAnswer = () => lateNote(7, "K is 1024.");
     const { retain, makeClient } = stubClient();
     await runRetainHook(spec, makeClient);
     expect(retain).not.toHaveBeenCalled();
@@ -1409,9 +1425,7 @@ describe("runRetainHook with the live session on a session", () => {
           "Hindsight is thinking (the agent picks this up with your next message):\n- K is 1024.",
       },
     ]);
-    expect(takePendingContext(notesKey("claude-code"), `sess-live-${basename(root)}`)).toBe(
-      rendered
-    );
+    expect(await nextPrompt()).toContain("thought #7: K is 1024.");
   });
 
   it("a headless run is not held open: a late note waits for the next prompt, as in a terminal", async () => {
@@ -1425,19 +1439,16 @@ describe("runRetainHook with the live session on a session", () => {
         message: { role: "user", content: "run the job" },
       })
     );
-    const rendered = `${NOTE_LEAD.replace("thought:", "thought #9:")} Link the stale page every run.`;
     let calls = 0;
     syncAnswer = async () => {
       calls++;
-      return { notes: [rendered], unsupported: false, checking: true };
+      return { ...(await lateNote(9, "Link the stale page every run.")), checking: true };
     };
     const { makeClient } = stubClient();
     await runRetainHook(spec, makeClient);
     expect(calls).toBe(1);
     expect(written.map((w) => JSON.parse(w)).some((o) => "decision" in o)).toBe(false);
-    expect(takePendingContext(notesKey("claude-code"), `sess-live-${basename(root)}`)).toBe(
-      rendered
-    );
+    expect(await nextPrompt()).toContain("thought #9: Link the stale page every run.");
   });
 
   it("an interactive run never waits and never blocks", async () => {
